@@ -1,192 +1,120 @@
-1
-2
-3
-4
-5
-6
-7
-8
-9
-10
-11
-12
-13
-14
-15
-16
-17
-18
-19
-20
-21
-22
-23
-24
-25
-26
-27
-28
-29
-30
-31
-32
-33
-34
-35
-36
-37
-38
-39
-40
-41
-42
-43
-44
-45
-46
-47
-48
-49
-50
-51
-52
-53
-54
-55
-56
-57
-58
-59
-60
-61
-62
-63
-64
-65
-66
-67
-68
-69
-70
-71
-72
-73
-74
-75
-76
-77
-78
-79
-80
-81
-82
-83
-84
-85
-86
-87
-88
-89
-90
-91
-92
-93
-94
-95
-96
-import os
-import warnings
-from datetime import date
+            "Dividend yield (%)": s.get("dividend_yield_pct", np.nan),
+            "Beta": beta_val,
+        })
 
-import numpy as np
-import pandas as pd
-import plotly.express as px
-import requests
-import streamlit as st
-import yfinance as yf
-from sklearn.compose import TransformedTargetRegressor
-from sklearn.impute import SimpleImputer
-from sklearn.metrics import r2_score
-from sklearn.neural_network import MLPRegressor
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
+    peer_df = pd.DataFrame(peer_rows)
+    num_cols = [c for c in peer_df.columns if c not in ("Ticker", "Company")]
+    peer_df[num_cols] = peer_df[num_cols].apply(pd.to_numeric, errors="coerce")
 
-try:  # Holt-Winters (ETS) time-series model
-    from statsmodels.tsa.holtwinters import ExponentialSmoothing
-except ImportError:
-    ExponentialSmoothing = None
+    # Turn every cell into text so no "None"/"nan" can ever appear
+    formats = {"Market cap ($bn)": "${:,.1f}", "Trailing P/E": "{:.1f}x", "Forward P/E": "{:.1f}x",
+               "Price / Sales": "{:.1f}x", "Dividend yield (%)": "{:.2f}%", "Beta": "{:.2f}"}
+    shown = peer_df.copy()
+    for col, f in formats.items():
+        shown[col] = peer_df[col].apply(lambda v, f=f: "—" if pd.isna(v) else f.format(v))
+    st.dataframe(shown, hide_index=True)
 
-try:  # SARIMA model
-    from statsmodels.tsa.statespace.sarimax import SARIMAX
-except ImportError:
-    SARIMAX = None
+    if peer_errors:
+        st.warning("Some peer data could not be loaded: " + "; ".join(peer_errors))
+    st.caption("Peer data are provider-supplied snapshots and may be missing or calculated on different bases. "
+               "Forward P/E uses automatic estimates where available, or the EPS you entered above. "
+               "'—' means the value could not be retrieved or is not meaningful (e.g. negative earnings). "
+               "Confirm comparability before drawing conclusions.")
+    st.download_button("Download peer comparison CSV", peer_df.to_csv(index=False).encode(),
+                       "mrk_peer_comparison.csv", "text/csv")
 
-st.set_page_config(page_title="MRK Equity Research", page_icon="📊", layout="wide")
+# ----------------------------- Methodology -----------------------------
+with tabs[6]:
+    st.subheader("Methodology, assumptions & limitations")
+    st.markdown("""
+**Data hierarchy**
+1. SEC EDGAR 10-K/10-Q filings for reported financial statements (all candidate XBRL tags are combined; earlier tags take priority and later tags fill gaps).
+2. Merck annual reports and earnings releases for product-level sales and management guidance.
+3. Yahoo Finance for market prices, dividends, market capitalization, and peer snapshots (with fallbacks: fast_info, balance sheet, dividend history, regression beta).
+4. FRED for Treasury yields, rates, and macroeconomic series.
 
-# ----------------------------- Configuration -----------------------------
-SEC_CONTACT_EMAIL = os.getenv("SEC_CONTACT_EMAIL", "replace-with-your-email@example.com")
-SEC_HEADERS = {
-    "User-Agent": f"MRK Equity Research Student contact: {SEC_CONTACT_EMAIL}"
-}
-SEC_CIK = "0000310158"
-FRED_DEFAULT_SERIES = {
-    "10-Year Treasury": "DGS10",
-    "Effective Fed Funds Rate": "FEDFUNDS",
-    "CPI": "CPIAUCSL",
-}
-PEERS = ["PFE", "ABBV", "BMY"]
-PEER_NAMES = {"MRK": "Merck & Co.", "PFE": "Pfizer", "ABBV": "AbbVie", "BMY": "Bristol-Myers Squibb"}
-TICKER = "MRK"
-PRICE_YEARS = 10  # price-history window; all price labels below use this value
-TRAIN_WINDOW = 32  # quarters (~8 years) used to fit each model; older data reflects a different Merck
+**Core formulas**
+- Daily return: `P(t) / P(t-1) - 1`
+- Dividend yield: `trailing-12-month dividends / latest price`
+- CAPM cost of equity: `Risk-free rate + beta × equity risk premium`
+- WACC: `E/(D+E) × cost of equity + D/(D+E) × cost of debt × (1-tax rate)`
+- FCFF: `EBIT × (1-tax) + D&A - CapEx - change in NWC`
+- Terminal value: `FCFF(n+1) / (WACC - terminal growth)`
+- Equity value: `Enterprise value - debt + cash`
+- EBIT proxy (when operating income is not reported and both values are available): `Pre-tax income + interest expense`
 
-st.title("Merck & Co. (MRK) | Equity Research & Valuation")
-st.caption("Educational research tool. Not investment advice. Market and filing data may be delayed or revised. Yahoo market snapshots are current, not historical as of the selected valuation date.")
+**Revenue forecast models**
+- Target: next quarter's revenue. Quarterly figures come from SEC filings; Q4 is the full-year figure minus the nine-month year-to-date figure.
+- Seasonal YoY (baseline): same quarter last year × (1 + latest YoY growth).
+- Neural network: small MLP predicting log growth versus the same quarter last year, using scale-free features (QoQ and YoY growth, R&D / revenue, net margin, next-quarter seasonality dummies). The log-growth target is standardized.
+- Holt-Winters (damped trend, multiplicative seasonality) and SARIMA(0,1,1)(0,1,1,4) are time-series models; SARIMA is fitted on log revenue. Both require `statsmodels`.
+- Each held-out quarter is forecast walk-forward: models are refit on the most recent 32 quarters known at that time. The latest 20% of quarters (at least four) are held out.
 
-with st.sidebar:
-    st.header("Data & assumptions")
-    st.markdown("**Data sources**")
-    st.write("Yahoo Finance · SEC EDGAR · FRED")
-    if "replace-with-your-email" in SEC_CONTACT_EMAIL:
-        st.warning("SEC requires a valid contact email in its User-Agent. Set SEC_CONTACT_EMAIL before running, or SEC requests may be rejected.")
-    if st.button("Clear cached data / retry"):
-        st.cache_data.clear()
-        st.rerun()
-    fred_key = st.text_input("FRED API key (optional)", type="password",
-                             help="Get a key from fred.stlouisfed.org. Without it, enter the risk-free rate manually.")
-    st.markdown("---")
-    as_of = st.date_input("Forecast anchor date", value=date.today())
-    st.markdown("---")
-    st.subheader("DCF assumptions")
-    forecast_years = st.slider("Forecast horizon (years)", 5, 10, 5)
-    risk_free_manual = st.number_input("Risk-free rate (%)", min_value=0.0, max_value=15.0, value=4.2, step=0.1)
-    equity_risk_premium = st.number_input("Equity risk premium (%)", min_value=0.0, max_value=15.0, value=5.0, step=0.1)
-    cost_of_debt = st.number_input("Pre-tax cost of debt (%)", min_value=0.0, max_value=20.0, value=4.5, step=0.1)
-    tax_rate = st.slider("Marginal tax rate (%)", 0, 40, 15)
-    terminal_growth = st.number_input("Terminal growth rate (%)", min_value=0.0, max_value=6.0, value=2.5, step=0.1)
-    st.markdown("---")
-    st.subheader("Patent-cliff assumptions")
-    keytruda_revenue = st.number_input(
-        "Latest annual Keytruda revenue ($bn)", min_value=0.0, value=29.5, step=0.5,
-        help="Replace this illustrative starting value with the latest reported figure from Merck's annual report.")
-    non_keytruda_growth = st.number_input("Non-Keytruda annual revenue growth (%)", min_value=-10.0, max_value=20.0, value=5.0, step=0.5)
-    pre_cliff_growth = st.number_input("Keytruda growth before erosion (%)", min_value=-20.0, max_value=30.0, value=5.0, step=0.5)
-    erosion = st.number_input("Annual Keytruda erosion after cliff begins (%)", min_value=0.0, max_value=80.0, value=25.0, step=1.0)
-    cliff_start_year = st.number_input("First erosion year", min_value=2026, max_value=2035, value=2029, step=1)
-    st.caption("Patent timing and biosimilar entry are uncertain. Treat the erosion rate and start year as scenarios, not facts.")
+**Data handling**
+- Missing values are never filled with zeros, forward-fills or interpolation in the financial tables. Gaps display as "—". (The neural network imputes missing feature values with the training median.)
+- DCF change in NWC is approximated as revenue growth multiplied by the NWC investment percentage; it is not calculated as the full NWC balance.
+- Revenue and EBIT margin in the DCF come from the same fiscal year. Current Yahoo market data are not historical as of the selected valuation date.
 
+**Important limitations**
+- Patent expiration and biosimilar launch dates are legal and commercial uncertainties; verify the specific patents, geographies, and litigation status from primary sources.
+- The patent-cliff model is a simplified revenue bridge, not a pharmaceutical product-level forecast.
+- The DCF is a teaching model. It should be improved with explicit product/segment forecasts, margin drivers, tax assumptions, and a consistent balance-sheet bridge.
+- The forecast comparison uses a small sample and a short test window; treat it as exploratory, not predictive evidence.
+- Yahoo Finance data are not guaranteed to be complete or stable. SEC XBRL tags may require manual reconciliation to reported statements.
+- Historical stock returns are not forecasts of future returns.
+- Do not treat the output as a buy/sell recommendation.
+""")
+    st.markdown("**Suggested sources:** SEC EDGAR company filings (CIK 0000310158), Merck investor relations, Yahoo Finance, and FRED.")
+    st.code("pip install -U streamlit yfinance pandas numpy plotly requests scikit-learn statsmodels\nstreamlit run app.py",
+            language="bash")
 
-# ----------------------------- Generic helpers -----------------------------
-def _num(x):
-    """Convert to float or NaN."""
-    try:
-        v = float(x)
-        return v if np.isfinite(v) else np.nan
-    except (TypeError, ValueError):
-        return np.nan
+# ----------------------------- Revenue Forecast -----------------------------
+with tabs[7]:
+    st.subheader("Revenue forecast: Holt-Winters, Seasonal YoY, SARIMA and Neural Network (exploratory)")
+    st.markdown("Compares Holt-Winters (Holt), a seasonal YoY baseline, SARIMA and a small neural network at "
+                "predicting **next quarter's revenue** from SEC quarterly filings, using a walk-forward "
+                "hold-out of the most recent quarters.")
+    if sec_q_df.empty:
+        st.warning("SEC quarterly data could not be loaded, so the forecast comparison is unavailable.")
+    else:
+        try:
+            with st.spinner("Fitting models..."):
+                metrics_df, predictions_df, next_quarter_df = run_ml_forecast(sec_q_df)
+        except ValueError as e:
+            st.warning(str(e))
+        except Exception as e:
+            st.error(f"Forecast failed: {e}")
+        else:
+            st.markdown("#### Hold-out accuracy (lower is better; Seasonal YoY is the benchmark to beat)")
+            st.dataframe(metrics_df.style.format(
+                {"RMSE ($bn)": "{:.2f}", "MAE ($bn)": "{:.2f}", "MAPE (%)": "{:.1f}", "R-squared": "{:.2f}"}, na_rep="—"),
+                hide_index=True)
 
+            actual_df = (predictions_df.drop_duplicates("Target quarter end")
+                         [["Target quarter end", "Actual revenue ($bn)"]]
+                         .rename(columns={"Actual revenue ($bn)": "Revenue ($bn)"}))
+            actual_df["Model"] = "Actual"
+            model_options = metrics_df["Model"].tolist()
+            shown_models = st.multiselect("Models to plot", model_options, default=model_options)
+            pred_df = predictions_df[predictions_df["Model"].isin(shown_models)].rename(
+                columns={"Predicted revenue ($bn)": "Revenue ($bn)"})[
+                ["Target quarter end", "Model", "Revenue ($bn)"]]
+            chart_df = pd.concat([actual_df[["Target quarter end", "Model", "Revenue ($bn)"]], pred_df],
+                                 ignore_index=True)
+            st.plotly_chart(px.line(chart_df, x="Target quarter end", y="Revenue ($bn)", color="Model",
+                                    markers=True, title="Hold-out quarters: actual vs predicted revenue"),
+                            key="ml_forecast_chart")
 
-def _first_valid(*vals):
-    for v in vals:
-        v = _num(v)
-        if pd.notna(v) and v != 0:
+            with st.expander("Check the quarterly revenue data used (compare with Merck's 10-K/10-Q)"):
+                st.dataframe((sec_q_df[["Revenue"]].dropna() / 1e9).tail(16).style.format("${:,.2f}B"))
+
+            st.markdown("#### Next-quarter revenue forecast")
+            st.dataframe(next_quarter_df.style.format({"Next-quarter revenue forecast ($bn)": "${:,.2f}B"}),
+                         hide_index=True)
+            st.download_button("Download hold-out predictions CSV",
+                               predictions_df.to_csv(index=False).encode(), "mrk_forecast_predictions.csv", "text/csv")
+            st.caption("Small sample, short test window, no hyperparameter tuning. The neural network is trained on "
+                       "log YoY growth and is noisy with few quarters. Not investment advice.")
+
+st.markdown("---")
+st.caption(f"Built for educational use · Forecast anchor date: {as_of.isoformat()} · Market quote is current; data retrieval is subject to provider availability and API terms.")
