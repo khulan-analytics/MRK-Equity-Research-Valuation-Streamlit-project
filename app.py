@@ -1,4 +1,5 @@
 import warnings
+from contextlib import contextmanager
 from datetime import date
 
 import numpy as np
@@ -27,9 +28,7 @@ except ImportError:
 st.set_page_config(page_title="MRK Equity Research", page_icon="📊", layout="wide")
 
 # ----------------------------- Configuration -----------------------------
-SEC_HEADERS = {
-    "User-Agent": "MRK-Equity-Research-Student student.project@example.com"
-}
+DEFAULT_SEC_EMAIL = "student.project@example.com"
 SEC_CIK = "0000310158"
 FRED_DEFAULT_SERIES = {
     "10-Year Treasury": "DGS10",
@@ -41,6 +40,19 @@ PEER_NAMES = {"MRK": "Merck & Co.", "PFE": "Pfizer", "ABBV": "AbbVie", "BMY": "B
 TICKER = "MRK"
 PRICE_YEARS = 10  # price-history window; all price labels below use this value
 TRAIN_WINDOW = 32  # quarters (~8 years) used to fit each model; older data reflects a different Merck
+NN_NAME = "Neural Network (experimental)"
+NAIVE_NAME = "Naive (last quarter)"
+
+SCENARIO_NARRATIVES = {
+    "Bull": "Slower biosimilar penetration and stronger replacement-product growth. Keytruda erodes more slowly, "
+            "the rest of the portfolio grows faster, and new launches ramp above the base case.",
+    "Base": "Moderate erosion after the cliff begins and continued growth in the rest of the portfolio. "
+            "New launches ramp as entered in the sidebar.",
+    "Bear": "Faster biosimilar penetration and weaker replacement-product growth. Keytruda erodes faster, "
+            "the rest of the portfolio grows more slowly, and new launches under-deliver.",
+}
+# (erosion multiplier, change in non-Keytruda growth in percentage points, pipeline multiplier)
+SCENARIO_DEFAULTS = {"Bull": (0.6, 1.0, 1.5), "Base": (1.0, 0.0, 1.0), "Bear": (1.5, -2.0, 0.5)}
 
 st.title("Merck & Co. (MRK) | Equity Research & Valuation")
 st.caption("Educational research tool. Not investment advice. Market and filing data may be delayed or revised.")
@@ -54,6 +66,8 @@ with st.sidebar:
         st.rerun()
     fred_key = st.text_input("FRED API key (optional)", type="password",
                              help="Get a key from fred.stlouisfed.org. Without it, enter the risk-free rate manually.")
+    sec_email = st.text_input("Your email for SEC requests", value="", placeholder="you@university.edu",
+                              help="The SEC asks every automated client to identify itself. A placeholder address may be blocked.")
     st.markdown("---")
     as_of = st.date_input("Valuation date", value=date.today())
     st.markdown("---")
@@ -67,16 +81,46 @@ with st.sidebar:
     st.markdown("---")
     st.subheader("Patent-cliff assumptions")
     keytruda_revenue = st.number_input(
-        "Latest annual Keytruda revenue ($bn)", min_value=0.0, value=29.5, step=0.5,
-        help="Replace this illustrative starting value with the latest reported figure from Merck's annual report.")
-    non_keytruda_growth = st.number_input("Non-Keytruda annual revenue growth (%)", min_value=-10.0, max_value=20.0, value=5.0, step=0.5)
+        "Keytruda annual revenue ($bn)", min_value=0.0, value=29.5, step=0.5,
+        help="Replace this illustrative starting value with the reported figure from Merck's annual report.")
+    keytruda_fy = st.number_input(
+        "Fiscal year of the Keytruda revenue above", min_value=2015, max_value=2035, value=2024, step=1,
+        help="Must match the fiscal year of the total revenue taken from SEC filings, or the revenue split is distorted.")
+    non_keytruda_growth = st.number_input("Existing non-Keytruda annual growth (%)", min_value=-10.0, max_value=20.0, value=3.0, step=0.5,
+                                          help="Growth of the existing portfolio. Keep this modest if you also add pipeline revenue below, "
+                                               "to avoid counting new launches twice.")
     pre_cliff_growth = st.number_input("Keytruda growth before erosion (%)", min_value=-20.0, max_value=30.0, value=5.0, step=0.5)
     erosion = st.number_input("Annual Keytruda erosion after cliff begins (%)", min_value=0.0, max_value=80.0, value=25.0, step=1.0)
     cliff_start_year = st.number_input("First erosion year", min_value=2026, max_value=2035, value=2029, step=1)
+    st.markdown("**Replacement revenue (new launches & pipeline)**")
+    pipeline_y1 = st.number_input("Pipeline / new-launch revenue in year 1 ($bn)", min_value=0.0, value=2.0, step=0.5,
+                                  help="Illustrative. Revenue from products not yet in the existing portfolio.")
+    pipeline_growth = st.number_input("Pipeline revenue growth per year (%)", min_value=-20.0, max_value=100.0, value=35.0, step=5.0)
+    with st.expander("Scenario multipliers (Bull / Base / Bear)"):
+        st.caption("Each scenario adjusts the base assumptions above. These are narratives, not predictions.")
+        scn_params = {}
+        for _name, (_em, _ga, _pm) in SCENARIO_DEFAULTS.items():
+            st.markdown(f"**{_name}**")
+            _c1, _c2, _c3 = st.columns(3)
+            scn_params[_name] = {
+                "erosion_mult": _c1.number_input("Erosion x", min_value=0.0, max_value=3.0, value=_em, step=0.1, key=f"scn_em_{_name}"),
+                "growth_adj": _c2.number_input("Growth +/- pts", min_value=-10.0, max_value=10.0, value=_ga, step=0.5, key=f"scn_ga_{_name}"),
+                "pipeline_mult": _c3.number_input("Pipeline x", min_value=0.0, max_value=3.0, value=_pm, step=0.1, key=f"scn_pm_{_name}"),
+            }
     st.caption("Patent timing and biosimilar entry are uncertain. Treat the erosion rate and start year as scenarios, not facts.")
 
 
 # ----------------------------- Generic helpers -----------------------------
+@contextmanager
+def guarded(name):
+    """Keep one failing tab from taking down the whole app; show the traceback instead."""
+    try:
+        yield
+    except Exception as e:  # Streamlit's rerun/stop signals are BaseExceptions and pass through
+        st.error(f"The '{name}' tab hit an error: {type(e).__name__}: {e}")
+        st.exception(e)
+
+
 def _num(x):
     """Convert to float or NaN."""
     try:
@@ -96,6 +140,11 @@ def _first_valid(*vals):
 
 def fmt_bn(x):
     return "—" if pd.isna(x) else f"${x:,.2f}B"
+
+
+def esc(text):
+    """Escape dollar signs so Streamlit markdown does not turn '$...$' into LaTeX."""
+    return str(text).replace("$", "\\$")
 
 
 def safe_latest(series, default=np.nan):
@@ -129,6 +178,12 @@ def show_df(df, fmt="{:,.2f}"):
             return str(v)
 
     st.dataframe(df.style.format(_fmt))
+
+
+def styled(df, fmt):
+    """Styler that ignores format keys for missing columns and resets the index."""
+    df = df.reset_index(drop=True)
+    return df.style.format({k: v for k, v in fmt.items() if k in df.columns}, na_rep="—")
 
 
 # ----------------------------- Yahoo Finance -----------------------------
@@ -344,25 +399,28 @@ def fred_series(series_id, api_key):
 
 # ----------------------------- SEC EDGAR -----------------------------
 @st.cache_data(ttl=86400, show_spinner=False)
-def sec_companyfacts(cik):
+def sec_companyfacts(cik, contact_email):
     url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik.zfill(10)}.json"
-    r = requests.get(url, headers=SEC_HEADERS, timeout=30)
+    headers = {"User-Agent": f"MRK-Equity-Research-Student {contact_email or DEFAULT_SEC_EMAIL}"}
+    r = requests.get(url, headers=headers, timeout=30)
     r.raise_for_status()
     return r.json()
 
 
-def sec_fact_series(companyfacts, tag_candidates, unit_preference=None):
-    """Extract annual SEC XBRL observations for a tag; prefer 10-K FY observations."""
+def _empty_fact_frame():
+    return pd.DataFrame({"value": pd.Series(dtype=float), "filed": pd.Series(dtype=object),
+                         "tag": pd.Series(dtype=object)}, index=pd.DatetimeIndex([]))
+
+
+def _sec_fact_frame(companyfacts, tag):
+    """Annual (10-K, FY) observations for one XBRL tag: value, filing date and tag, indexed by period end."""
     facts = companyfacts.get("facts", {}).get("us-gaap", {})
-    tag = next((t for t in tag_candidates if t in facts), None)
-    if not tag:
-        return pd.Series(dtype=float, name=(tag_candidates[0] if tag_candidates else ""))
+    if tag not in facts:
+        return _empty_fact_frame()
     units = facts[tag].get("units", {})
-    unit = unit_preference if unit_preference in units else (
-        "USD" if "USD" in units else next(iter(units), None)
-    )
+    unit = "USD" if "USD" in units else next(iter(units), None)
     if unit is None:
-        return pd.Series(dtype=float, name=tag)
+        return _empty_fact_frame()
     rows = []
     for x in units[unit]:
         if x.get("form") != "10-K" or x.get("fp") != "FY" or not x.get("end"):
@@ -371,24 +429,22 @@ def sec_fact_series(companyfacts, tag_candidates, unit_preference=None):
             days = (pd.to_datetime(x["end"]) - pd.to_datetime(x["start"])).days
             if not 300 <= days <= 400:
                 continue
-        rows.append({"date": pd.to_datetime(x["end"]), "value": float(x["val"]),
-                     "filed": x.get("filed", ""), "fy": x.get("fy")})
+        rows.append({"date": pd.to_datetime(x["end"]), "value": float(x["val"]), "filed": x.get("filed", "")})
     if not rows:
-        return pd.Series(dtype=float, name=tag)
-    df = pd.DataFrame(rows).sort_values(["date", "filed"]).drop_duplicates("date", keep="last")
-    s = df.set_index("date")["value"].sort_index()
-    s.name = tag
-    return s
+        return _empty_fact_frame()
+    df = (pd.DataFrame(rows).sort_values(["date", "filed"]).drop_duplicates("date", keep="last")
+          .set_index("date"))
+    df["tag"] = tag
+    return df[["value", "filed", "tag"]]
 
 
-def sec_fact_series_multi(companyfacts, tag_candidates):
+def sec_fact_frame_multi(companyfacts, tag_candidates):
     """Combine ALL candidate tags. Earlier tags take priority; later tags fill gaps."""
-    combined = pd.Series(dtype=float, index=pd.DatetimeIndex([]))
-    for tag in tag_candidates:
-        s = sec_fact_series(companyfacts, [tag])
-        if not s.empty:
-            combined = combined.combine_first(s)
-    return combined.sort_index()
+    frames = [f for f in (_sec_fact_frame(companyfacts, t) for t in tag_candidates) if not f.empty]
+    if not frames:
+        return _empty_fact_frame()
+    out = pd.concat(frames)
+    return out[~out.index.duplicated(keep="first")].sort_index()
 
 
 def clean_sec(df, core=("Revenue", "Net income")):
@@ -405,8 +461,9 @@ def clean_sec(df, core=("Revenue", "Net income")):
     return df
 
 
-def get_sec_financials():
-    cf = sec_companyfacts(SEC_CIK)
+def get_sec_financials(contact_email):
+    """Returns (annual financials in USD, data-quality table describing where each key value came from)."""
+    cf = sec_companyfacts(SEC_CIK, contact_email)
     definitions = {
         "Revenue": ["RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues",
                     "SalesRevenueNet", "SalesRevenueGoodsNet"],
@@ -428,15 +485,34 @@ def get_sec_financials():
                           "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments"],
         "Interest expense": ["InterestExpense", "InterestExpenseDebt", "InterestExpenseNonoperating"],
     }
-    out = {label: sec_fact_series_multi(cf, tags) for label, tags in definitions.items()}
-    df = pd.concat(out, axis=1).sort_index()
+    frames = {label: sec_fact_frame_multi(cf, tags) for label, tags in definitions.items()}
+    df = pd.concat({label: f["value"].astype(float) for label, f in frames.items()}, axis=1).sort_index()
+    idx = df.index
 
     # Merck doesn't report an operating income line, so use an EBIT proxy (pre-tax income + interest).
+    # A missing interest-expense value is treated as zero in this proxy only.
+    oi_direct = df["Operating income"]
     ebit_proxy = df["Pretax income"] + df["Interest expense"].fillna(0)
-    df["Operating income"] = df["Operating income"].fillna(ebit_proxy)
-    df = df.drop(columns=["Pretax income", "Interest expense"])
+    df["Operating income"] = oi_direct.fillna(ebit_proxy)
 
-    return clean_sec(df)
+    source = pd.Series(
+        np.select([oi_direct.notna().to_numpy(), df["Pretax income"].notna().to_numpy()],
+                  ["SEC XBRL (reported)", "Calculated proxy (pre-tax income + interest)"], default="Missing"),
+        index=idx)
+    oi_filed = frames["Operating income"]["filed"].reindex(idx)
+    oi_filed = oi_filed.where(oi_direct.notna(), frames["Pretax income"]["filed"].reindex(idx))
+    quality = pd.DataFrame({
+        "Revenue XBRL tag": frames["Revenue"]["tag"].reindex(idx),
+        "Revenue filed": frames["Revenue"]["filed"].reindex(idx),
+        "Operating income source": source,
+        "Operating income XBRL tag": frames["Operating income"]["tag"].reindex(idx),
+        "Operating income filed": oi_filed,
+        "Interest expense reported": df["Interest expense"].notna().map({True: "Yes", False: "No (treated as 0)"}),
+    }, index=idx)
+
+    df = df.drop(columns=["Pretax income", "Interest expense"])
+    df = clean_sec(df)
+    return df, quality.reindex(df.index)
 
 
 def sec_quarterly_series(companyfacts, tag_candidates):
@@ -461,7 +537,7 @@ def sec_quarterly_series(companyfacts, tag_candidates):
         if rows:
             frames.append(pd.DataFrame(rows))
     if not frames:
-        return pd.Series(dtype=float)
+        return pd.Series(dtype=float, index=pd.DatetimeIndex([]))
 
     df = pd.concat(frames, ignore_index=True)
     df = (df.sort_values(["start", "end", "prio", "filed"], ascending=[True, True, True, False])
@@ -477,12 +553,13 @@ def sec_quarterly_series(companyfacts, tag_candidates):
         if not match.empty:
             q4[fy["end"]] = fy["val"] - match.iloc[0]["val"]
 
-    s = pd.concat([quarters, pd.Series(q4, dtype=float)]).sort_index()
+    q4_series = pd.Series(q4, dtype=float) if q4 else pd.Series(dtype=float, index=pd.DatetimeIndex([]))
+    s = pd.concat([quarters, q4_series]).sort_index()
     return s[~s.index.duplicated(keep="first")]
 
 
-def get_sec_quarterly_financials():
-    cf = sec_companyfacts(SEC_CIK)
+def get_sec_quarterly_financials(contact_email):
+    cf = sec_companyfacts(SEC_CIK, contact_email)
     definitions = {
         "Revenue": ["RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues",
                     "SalesRevenueNet", "SalesRevenueGoodsNet"],
@@ -495,7 +572,7 @@ def get_sec_quarterly_financials():
     return df.dropna(how="all")
 
 
-# ----------------------------- Revenue forecast (Holt-Winters, Seasonal YoY, SARIMA, Neural Network) -----------------------------
+# ----------------------------- Revenue forecast (Naive, Seasonal YoY, Holt-Winters, SARIMA, Neural Network) -----------------------------
 def build_ml_dataset(qdf):
     """
     Scale-free features known at quarter t. The target is next quarter's revenue, modelled as
@@ -521,7 +598,7 @@ def build_ml_dataset(qdf):
         feat["Net margin"] = df["Net income"] / rev
     target_quarter = pd.DatetimeIndex(df.index + pd.offsets.QuarterEnd(1)).quarter
     for q in (2, 3, 4):
-        feat[f"Target is Q{q}"] = (target_quarter == q).astype(float)
+        feat[f"Target is Q{q}"] = (np.asarray(target_quarter) == q).astype(float)
     feat = feat.replace([np.inf, -np.inf], np.nan)
 
     # last = revenue now; base = revenue in the same quarter as the target, one year earlier (t-3)
@@ -537,7 +614,8 @@ def build_ml_dataset(qdf):
 
     latest_features, latest_aux = feat.iloc[[-1]], aux.iloc[[-1]]
     X, y, aux_t = feat[has_target].copy(), y_all[has_target].copy(), aux[has_target].copy()
-    X.index = y.index = aux_t.index = pd.DatetimeIndex(next_dates[has_target])  # index = target quarter end
+    new_index = pd.DatetimeIndex(next_dates[has_target])  # index = target quarter end
+    X.index, y.index, aux_t.index = new_index, new_index, new_index
     return X, y, aux_t, latest_features, latest_aux
 
 
@@ -630,8 +708,11 @@ def run_ml_forecast(quarterly_df):
     ts_preds = {name: [] for name in ts_funcs}
     for i in range(split, len(X)):
         lo = max(0, i - TRAIN_WINDOW)
-        nn = _make_nn().fit(X.iloc[lo:i], g_all.iloc[lo:i])
-        nn_preds.append(float(aux["base"].iloc[i]) * float(np.exp(nn.predict(X.iloc[[i]])[0])))
+        try:
+            nn = _make_nn().fit(X.iloc[lo:i], g_all.iloc[lo:i])
+            nn_preds.append(float(aux["base"].iloc[i]) * float(np.exp(nn.predict(X.iloc[[i]])[0])))
+        except Exception:
+            nn_preds.append(np.nan)
         history = revenue_history[max(0, i + 1 - TRAIN_WINDOW - 4): i + 1]
         for name, fn in ts_funcs.items():
             ts_preds[name].append(fn(history))
@@ -648,60 +729,118 @@ def run_ml_forecast(quarterly_df):
                 "Predicted revenue ($bn)": float(estimate) / 1e9,
             })
 
-    # Seasonal YoY: same quarter last year x (1 + latest YoY growth)
+    # Baselines: naive (last quarter carried forward) and seasonal YoY (same quarter last year x latest YoY growth)
+    log_predictions(NAIVE_NAME, "Baseline", aux_test["last"].values)
     log_predictions("Seasonal YoY", "Baseline", (aux_test["base"] * (1 + aux_test["yoy"])).values)
-    log_predictions("Neural Network", "ML", nn_preds)
+    if not np.isnan(nn_preds).any():
+        log_predictions(NN_NAME, "ML (experimental)", nn_preds)
     for name, predicted in ts_preds.items():
         if not np.isnan(predicted).any():       # skip a model that is unavailable or failed to fit
             log_predictions(name, "Time series", predicted)
 
     # Next quarter: refit on the most recent TRAIN_WINDOW labeled quarters.
     base_now = float(latest_aux["base"].iloc[0])
-    next_quarter = {"Seasonal YoY": base_now * (1 + float(latest_aux["yoy"].iloc[0])) / 1e9}
-    nn = _make_nn().fit(X.iloc[-TRAIN_WINDOW:], g_all.iloc[-TRAIN_WINDOW:])
-    next_quarter["Neural Network"] = base_now * float(np.exp(nn.predict(latest_features)[0])) / 1e9
+    next_quarter = {
+        NAIVE_NAME: float(latest_aux["last"].iloc[0]) / 1e9,
+        "Seasonal YoY": base_now * (1 + float(latest_aux["yoy"].iloc[0])) / 1e9,
+    }
+    try:
+        nn = _make_nn().fit(X.iloc[-TRAIN_WINDOW:], g_all.iloc[-TRAIN_WINDOW:])
+        next_quarter[NN_NAME] = base_now * float(np.exp(nn.predict(latest_features)[0])) / 1e9
+    except Exception:
+        pass
     for name, fn in ts_funcs.items():
         value = fn(revenue_history[-(TRAIN_WINDOW + 4):])
         if not np.isnan(value):
             next_quarter[name] = value / 1e9
 
     metrics_df = pd.DataFrame(metric_rows).sort_values("RMSE ($bn)").reset_index(drop=True)
+    seasonal_rmse = metrics_df.loc[metrics_df["Model"] == "Seasonal YoY", "RMSE ($bn)"]
+    if len(seasonal_rmse) and seasonal_rmse.iloc[0] > 0:
+        metrics_df["RMSE vs Seasonal YoY (x)"] = metrics_df["RMSE ($bn)"] / seasonal_rmse.iloc[0]
     predictions_df = pd.DataFrame(prediction_rows)
     next_quarter_df = pd.DataFrame({
         "Model": list(next_quarter.keys()),
         "Next-quarter revenue forecast ($bn)": list(next_quarter.values()),
     })
-    return metrics_df, predictions_df, next_quarter_df
+    info = {
+        "test_start": y_test.index[0].date(),
+        "test_end": y_test.index[-1].date(),
+        "n_test": len(y_test),
+        "n_total": len(X),
+        "train_window": TRAIN_WINDOW,
+    }
+    return metrics_df, predictions_df, next_quarter_df, info
 
 
-# ----------------------------- Scenario model -----------------------------
-def build_patent_scenarios(latest_total_revenue, latest_keytruda, years, non_key_growth,
-                           pre_growth, post_erosion, cliff_year, start_year):
+# ----------------------------- Scenario + DCF model -----------------------------
+def build_path(total_revenue, keytruda_rev, years, base_year, a, scenario, sp):
+    """
+    Revenue path for one scenario ($bn). Splits revenue into Keytruda, the existing non-Keytruda portfolio
+    and new launches / pipeline. `a` holds base assumptions (fractions); `sp` the scenario multipliers.
+    """
+    s = sp[scenario]
+    erosion_rate = min(0.85, max(0.0, a["erosion"] * s["erosion_mult"]))
+    other_growth = a["non_key_growth"] + s["growth_adj"] / 100
+    kt = keytruda_rev
+    other = max(0.0, total_revenue - keytruda_rev)
     rows = []
-    for scenario, erosion_rate in [
-        ("Bull", max(0, post_erosion * 0.6)),
-        ("Base", post_erosion),
-        ("Bear", min(0.85, post_erosion * 1.5)),
-    ]:
-        kt = latest_keytruda
-        other = max(0.0, latest_total_revenue - latest_keytruda)
-        for i in range(1, years + 1):
-            yr = start_year + i
-            other *= (1 + non_key_growth)
-            if yr < cliff_year:
-                kt *= (1 + pre_growth)
-            else:
-                kt *= (1 - erosion_rate)
-            rows.append({"Scenario": scenario, "Year": yr, "Keytruda": kt,
-                         "Other revenue": other, "Total revenue": kt + other,
-                         "Keytruda erosion": erosion_rate})
+    for i in range(1, years + 1):
+        yr = base_year + i
+        other *= (1 + other_growth)
+        kt *= (1 + a["pre_growth"]) if yr < a["cliff_year"] else (1 - erosion_rate)
+        pipe = a["pipe_y1"] * (1 + a["pipe_growth"]) ** (i - 1) * s["pipeline_mult"]
+        rows.append({"Scenario": scenario, "Year": yr, "Keytruda": kt,
+                     "Existing non-Keytruda": other, "Pipeline / new launches": pipe,
+                     "Total revenue": kt + other + pipe, "Keytruda erosion": erosion_rate})
     return pd.DataFrame(rows)
 
 
-# ----------------------------- Data loading (each source isolated) -----------------------------
-tabs = st.tabs(["Overview", "Market data", "Financial statements", "Patent cliff",
-                "DCF valuation", "Peer comparison", "Methodology", "Revenue Forecast"])
+def build_patent_scenarios(total_revenue, keytruda_rev, years, base_year, a, sp):
+    return pd.concat([build_path(total_revenue, keytruda_rev, years, base_year, a, name, sp)
+                      for name in ("Bull", "Base", "Bear")], ignore_index=True)
 
+
+def run_dcf(path, starting_revenue, kt_margin, other_margin, tax, da_pct, capex_pct, nwc_pct):
+    """
+    FCFF by year. Change in NWC = (revenue this year - revenue last year) x NWC percentage, so it responds to
+    revenue growth (and releases cash when revenue shrinks). EBIT is built from product-level margins, so the
+    blended margin moves as Keytruda shrinks. All percentages are fractions.
+    """
+    rows, prev = [], starting_revenue
+    for _, r in path.sort_values("Year").iterrows():
+        rev = float(r["Total revenue"])
+        kt = float(r["Keytruda"])
+        other = rev - kt
+        ebit = kt * kt_margin + other * other_margin
+        nopat = ebit * (1 - tax)
+        da, capex = rev * da_pct, rev * capex_pct
+        delta_nwc = (rev - prev) * nwc_pct
+        rows.append({"Year": int(r["Year"]), "Revenue": rev, "Keytruda revenue": kt, "EBIT": ebit,
+                     "EBIT margin": ebit / rev if rev else np.nan, "NOPAT": nopat, "D&A": da, "CapEx": capex,
+                     "Change in NWC": delta_nwc, "FCFF": nopat + da - capex - delta_nwc})
+        prev = rev
+    return pd.DataFrame(rows)
+
+
+def discount_fcff(fcff, wacc, g, debt, cash, shares):
+    """Gordon-growth DCF. Returns NaNs when WACC <= g."""
+    fcff = np.asarray(fcff, dtype=float)
+    out = {"pv_fcff": np.nan, "tv": np.nan, "pv_tv": np.nan, "ev": np.nan, "eq": np.nan, "per_share": np.nan}
+    if not np.isfinite(wacc) or wacc <= g or len(fcff) == 0:
+        return out
+    factors = np.array([(1 + wacc) ** -(i + 1) for i in range(len(fcff))])
+    out["pv_fcff"] = float((fcff * factors).sum())
+    out["tv"] = float(fcff[-1] * (1 + g) / (wacc - g))
+    out["pv_tv"] = out["tv"] * float(factors[-1])
+    out["ev"] = out["pv_fcff"] + out["pv_tv"]
+    out["eq"] = out["ev"] - (debt - cash)
+    if pd.notna(shares) and shares > 0:
+        out["per_share"] = out["eq"] * 1e9 / shares
+    return out
+
+
+# ----------------------------- Data loading (each source isolated) -----------------------------
 load_errors = []
 
 with st.spinner("Loading MRK market and filing data..."):
@@ -716,13 +855,13 @@ with st.spinner("Loading MRK market and filing data..."):
         load_errors.append(f"Yahoo market snapshot: {snap_err}")
 
     try:
-        sec_df = get_sec_financials()
+        sec_df, sec_quality = get_sec_financials(sec_email)
     except Exception as e:
-        sec_df = pd.DataFrame()
+        sec_df, sec_quality = pd.DataFrame(), pd.DataFrame()
         load_errors.append(f"SEC annual financials: {e}")
 
     try:
-        sec_q_df = get_sec_quarterly_financials()
+        sec_q_df = get_sec_quarterly_financials(sec_email)
     except Exception as e:
         sec_q_df = pd.DataFrame()
         load_errors.append(f"SEC quarterly financials for forecast: {e}")
@@ -730,7 +869,8 @@ with st.spinner("Loading MRK market and filing data..."):
 if load_errors:
     st.error("Some live data could not be loaded:\n\n" + "\n".join(f"- {m}" for m in load_errors))
     st.info("Try 'Clear cached data / retry' in the sidebar, run `pip install -U yfinance`, "
-            "and note Yahoo may rate-limit requests. SEC requests require a descriptive User-Agent.")
+            "and note Yahoo may rate-limit requests. SEC requests need a real contact email (sidebar); "
+            "placeholder addresses are sometimes blocked.")
 
 # Normalize price data
 if not prices.empty:
@@ -756,12 +896,28 @@ if pd.isna(beta_display) and pd.notna(beta_regression):
     beta_display, beta_label = beta_regression, "Beta (5y vs S&P 500)"
 div_yield_pct = snap.get("dividend_yield_pct", np.nan)
 
-# Latest SEC fiscal year with revenue (used by the patent-cliff tab)
+# Latest SEC fiscal year with revenue (used by the patent-cliff and DCF tabs)
 rev_row = latest_row(sec_df, ["Revenue"])
 latest_revenue_bn = rev_row["Revenue"] / 1e9 if rev_row is not None else np.nan
+sec_fy = int(rev_row.name.year) if rev_row is not None else None
+sec_revenue_ok = bool(np.isfinite(latest_revenue_bn) and latest_revenue_bn > 0)
+# Base fiscal year for all scenario paths: the SEC revenue year when available, else the Keytruda input year
+base_year = sec_fy if (sec_revenue_ok and sec_fy) else int(keytruda_fy)
+
+ASSUME = {
+    "non_key_growth": non_keytruda_growth / 100,
+    "pre_growth": pre_cliff_growth / 100,
+    "erosion": erosion / 100,
+    "cliff_year": int(cliff_start_year),
+    "pipe_y1": float(pipeline_y1),
+    "pipe_growth": pipeline_growth / 100,
+}
+
+tabs = st.tabs(["Overview", "Market data", "Financial statements", "Patent cliff",
+                "DCF valuation", "Peer comparison", "Methodology", "Revenue Forecast"])
 
 # ----------------------------- Overview -----------------------------
-with tabs[0]:
+with tabs[0], guarded("Overview"):
     st.subheader("Company snapshot")
     st.write(f"**{snap.get('name', 'Merck & Co., Inc.')}** · NYSE: MRK · Pharmaceutical industry")
     c1, c2, c3, c4 = st.columns(4)
@@ -775,11 +931,11 @@ with tabs[0]:
     if not prices.empty:
         fig = px.line(prices, x=prices.index, y="Close", title="MRK adjusted closing price")
         fig.update_layout(xaxis_title="", yaxis_title="Price ($)")
-        st.plotly_chart(fig)
+        st.plotly_chart(fig, key="ov_price")
     st.caption("Market values are current provider snapshots; historical financial statements are based on SEC XBRL filings where available.")
 
 # ----------------------------- Market data -----------------------------
-with tabs[1]:
+with tabs[1], guarded("Market data"):
     st.subheader("Market performance and risk")
     if not prices.empty:
         c1, c2, c3 = st.columns(3)
@@ -788,9 +944,9 @@ with tabs[1]:
         c2.metric(f"{PRICE_YEARS}-year cumulative return", f"{prices['Cumulative return'].iloc[-1] * 100:.1f}%")
         c3.metric("Maximum drawdown", f"{((prices['Close'] / prices['Close'].cummax()) - 1).min() * 100:.1f}%")
         st.plotly_chart(px.line(prices, x=prices.index, y="Cumulative return",
-                                title="MRK cumulative total-return (dividend-adjusted)"))
+                                title="MRK cumulative total-return (dividend-adjusted)"), key="md_cum")
         st.plotly_chart(px.bar(prices.tail(90).reset_index(), x="Date", y="Volume",
-                               title="Recent trading volume"))
+                               title="Recent trading volume"), key="md_vol")
         st.download_button("Download MRK price history CSV", prices.to_csv().encode(), "mrk_prices.csv", "text/csv")
     else:
         st.warning("No Yahoo Finance price history is available.")
@@ -811,7 +967,7 @@ with tabs[1]:
         st.info(f"Enter a FRED API key in the sidebar to retrieve {sid}. For the DCF, you can use the manual risk-free rate assumption.")
 
 # ----------------------------- Financial statements -----------------------------
-with tabs[2]:
+with tabs[2], guarded("Financial statements"):
     st.subheader("SEC-reported annual financial data")
     if not sec_df.empty:
         display = sec_df.copy() / 1e9
@@ -828,11 +984,38 @@ with tabs[2]:
                    "Verify all figures against the original 10-K.")
 
         if chosen:
-            chart_df = display[chosen].reset_index(names="Fiscal year end").melt(
+            chart_df = display[chosen].rename_axis("Fiscal year end").reset_index().melt(
                 "Fiscal year end", var_name="Metric", value_name="USD billions").dropna()
             st.plotly_chart(px.line(chart_df, x="Fiscal year end", y="USD billions", color="Metric",
-                                    markers=True, title="Historical financial performance"))
+                                    markers=True, title="Historical financial performance"), key="fs_hist")
         st.download_button("Download SEC financial data CSV", sec_df.to_csv().encode(), "mrk_sec_financials.csv", "text/csv")
+
+        # ---- Data-quality check ----
+        st.markdown("#### Data-quality check")
+        if not sec_quality.empty:
+            qshow = sec_quality.copy()
+            qshow.index = qshow.index.year
+            qshow.index.name = "Fiscal year"
+            st.dataframe(qshow.fillna("—"))
+            st.caption("Shows whether each value came directly from SEC XBRL or from a calculated proxy, and when the filing "
+                       "was made. Operating income feeds the DCF's starting EBIT margin, so confirm it below.")
+            years_avail = sorted(qshow.index.tolist(), reverse=True)
+            recon_year = st.selectbox("Fiscal year to reconcile against Merck's 10-K", years_avail, key="recon_year")
+            sel = sec_df[sec_df.index.year == recon_year].iloc[-1]
+            c1, c2 = st.columns(2)
+            rep_rev = c1.number_input("Revenue reported in the 10-K ($bn)", value=None, step=0.1, key="recon_rev",
+                                      placeholder="Enter to compare")
+            rep_oi = c2.number_input("Operating income reported in the 10-K ($bn)", value=None, step=0.1, key="recon_oi",
+                                     placeholder="Enter to compare")
+            for label, rep, col in (("Revenue", rep_rev, "Revenue"), ("Operating income", rep_oi, "Operating income")):
+                if rep is not None and col in sel.index and pd.notna(sel[col]):
+                    diff = sel[col] / 1e9 - rep
+                    ok = abs(diff) <= max(0.005 * abs(rep), 0.05)
+                    (st.success if ok else st.warning)(
+                        f"{label}: SEC data {sel[col] / 1e9:,.2f} vs 10-K {rep:,.2f} (difference {diff:+.2f}) — "
+                        + ("matches within tolerance." if ok else "does not match; check tags or restatements."))
+            st.checkbox(f"I reconciled FY{recon_year} revenue and operating income to Merck's 10-K",
+                        key=f"recon_ok_{recon_year}")
     else:
         st.warning("SEC companyfacts data could not be loaded. Check the SEC request or use the company's filings directly.")
 
@@ -846,42 +1029,64 @@ with tabs[2]:
             st.warning(f"Yahoo statements unavailable: {e}")
 
 # ----------------------------- Patent cliff -----------------------------
-with tabs[3]:
+with tabs[3], guarded("Patent cliff"):
     st.subheader("Keytruda patent-cliff scenario model")
     st.markdown(
-        "This module separates Keytruda from the rest of Merck's revenue, then applies explicit scenario assumptions. "
-        "The starting Keytruda revenue is a user-editable input: verify it against Merck's latest annual report."
+        "This module splits Merck's revenue into **Keytruda**, the **existing non-Keytruda portfolio** and "
+        "**new launches / pipeline**, then applies explicit scenario assumptions. The Keytruda starting revenue is a "
+        "user-editable input: verify it against Merck's annual report."
     )
-    pc_revenue_bn = latest_revenue_bn
-    sec_revenue_ok = bool(np.isfinite(pc_revenue_bn) and pc_revenue_bn > 0)
+    pc_revenue_bn = latest_revenue_bn if sec_revenue_ok else 60.0
     if not sec_revenue_ok:
-        pc_revenue_bn = 60.0
-        st.warning("SEC revenue could not be read; using an illustrative total-revenue starting value of $60B. Replace it with the latest reported value.")
-    st.metric("Latest SEC annual revenue" if sec_revenue_ok else "Starting revenue (illustrative fallback)",
-              fmt_bn(pc_revenue_bn))
+        st.warning("SEC revenue could not be read; using an illustrative total-revenue starting value of \\$60B. "
+                   "Replace it with the latest reported value.")
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric(f"Total revenue (FY{sec_fy})" if sec_revenue_ok else "Total revenue (illustrative)", fmt_bn(pc_revenue_bn))
+    c2.metric(f"Keytruda revenue (FY{int(keytruda_fy)} input)", fmt_bn(keytruda_revenue))
+    c3.metric("Implied other revenue", fmt_bn(max(0.0, pc_revenue_bn - keytruda_revenue)))
+    if sec_revenue_ok and sec_fy != int(keytruda_fy):
+        st.warning(f"Fiscal-year mismatch: total revenue is FY{sec_fy} (SEC) but the Keytruda input is FY{int(keytruda_fy)}. "
+                   "The revenue split is distorted until both refer to the same year. Update the Keytruda revenue and "
+                   "fiscal year in the sidebar.")
     if keytruda_revenue >= pc_revenue_bn:
         st.warning("Keytruda revenue input is greater than or equal to total company revenue. Check the reporting year and units.")
-    scenarios = build_patent_scenarios(
-        pc_revenue_bn, keytruda_revenue, forecast_years,
-        non_keytruda_growth / 100, pre_cliff_growth / 100,
-        erosion / 100, int(cliff_start_year), as_of.year
-    )
+
+    scenarios = build_patent_scenarios(pc_revenue_bn, keytruda_revenue, forecast_years, base_year, ASSUME, scn_params)
+
+    st.markdown("#### Scenario narratives and parameters")
+    ncols = st.columns(3)
+    for col, name in zip(ncols, ("Bull", "Base", "Bear")):
+        sp = scn_params[name]
+        er = min(0.85, ASSUME["erosion"] * sp["erosion_mult"])
+        col.markdown(f"**{name}**")
+        col.caption(SCENARIO_NARRATIVES[name])
+        col.write(f"Erosion: {er * 100:.0f}%/yr · Existing growth: {ASSUME['non_key_growth'] * 100 + sp['growth_adj']:.1f}% · "
+                  f"Pipeline x{sp['pipeline_mult']:.1f}")
+
     fig = px.line(scenarios, x="Year", y="Total revenue", color="Scenario", markers=True,
                   title="Projected total revenue by patent-cliff scenario")
     fig.update_layout(yaxis_title="Revenue ($bn)")
-    st.plotly_chart(fig)
-    fig2 = px.line(scenarios, x="Year", y="Keytruda", color="Scenario", markers=True,
-                   title="Illustrative Keytruda revenue erosion")
-    fig2.update_layout(yaxis_title="Revenue ($bn)")
-    st.plotly_chart(fig2)
+    st.plotly_chart(fig, key="pc_total")
+
+    view = st.selectbox("Show revenue composition for", ["Base", "Bull", "Bear"], key="pc_view")
+    comp = (scenarios[scenarios["Scenario"] == view]
+            [["Year", "Keytruda", "Existing non-Keytruda", "Pipeline / new launches"]]
+            .melt("Year", var_name="Component", value_name="Revenue ($bn)"))
+    st.plotly_chart(px.bar(comp, x="Year", y="Revenue ($bn)", color="Component",
+                           title=f"{view} case: what replaces Keytruda revenue"), key="pc_comp")
+
     st.dataframe(scenarios.pivot(index="Year", columns="Scenario", values="Total revenue")
                  .style.format("${:,.1f}B", na_rep="—"))
     st.download_button("Download patent-cliff scenarios CSV", scenarios.to_csv(index=False).encode(),
                        "mrk_patent_scenarios.csv", "text/csv")
-    st.caption("This is a simplified scenario model, not a company forecast. It does not model product-level launches, geographic patent differences, litigation outcomes, or volume/price dynamics.")
+    st.caption("This is a simplified scenario model, not a company forecast. Scenario multipliers are narrative assumptions, "
+               "not evidence-based estimates: replace them with research on biosimilar timing, pricing, market share and "
+               "Merck's pipeline. It does not model product-level launches, geographic patent differences, litigation outcomes, "
+               "or volume/price dynamics.")
 
 # ----------------------------- DCF valuation -----------------------------
-with tabs[4]:
+with tabs[4], guarded("DCF valuation"):
     st.subheader("Discounted cash flow valuation")
     st.markdown("The DCF is an illustrative FCFF model. Review and replace assumptions with your own researched estimates.")
 
@@ -898,30 +1103,47 @@ with tabs[4]:
     op_margin_default = (max(0.05, min(0.50, op_income_bn / rev_bn))
                          if np.isfinite(op_income_bn) else 0.25)
 
+    # Data-quality banner for the starting EBIT margin
+    if row is not None and not sec_quality.empty and row.name in sec_quality.index:
+        qrow = sec_quality.loc[row.name]
+        reconciled = st.session_state.get(f"recon_ok_{row.name.year}", False)
+        st.info(f"Starting EBIT margin source: FY{row.name.year} · {qrow['Operating income source']} · "
+                f"filed {qrow['Operating income filed'] if pd.notna(qrow['Operating income filed']) else 'n/a'} · "
+                f"reconciled to the 10-K: {'yes' if reconciled else 'no (see Financial statements tab)'}")
+    else:
+        st.warning("No SEC operating income available; the starting EBIT margin is a placeholder.")
+
     c1, c2, c3 = st.columns(3)
     with c1:
         starting_revenue = st.number_input("Starting revenue ($bn)", min_value=1.0, value=float(round(rev_bn, 2)), step=1.0)
-        starting_ebit_margin = st.number_input("Starting EBIT margin (%)", min_value=-10.0, max_value=60.0,
+        starting_ebit_margin = st.number_input("Starting blended EBIT margin (%)", min_value=-10.0, max_value=60.0,
                                                value=float(round(op_margin_default * 100, 1)), step=0.5)
     with c2:
         da_pct = st.number_input("D&A / revenue (%)", min_value=0.0, max_value=30.0, value=5.0, step=0.5)
         capex_pct = st.number_input("CapEx / revenue (%)", min_value=0.0, max_value=30.0, value=4.0, step=0.5)
     with c3:
-        nwc_pct = st.number_input("Change in NWC / revenue (%)", min_value=-10.0, max_value=20.0, value=1.0, step=0.5)
+        nwc_pct = st.number_input("NWC investment (% of revenue change)", min_value=-10.0, max_value=50.0, value=10.0, step=1.0,
+                                  help="Change in net working capital = this percentage x (revenue this year - revenue last year).")
         dcf_scenario = st.selectbox("Patent-cliff scenario linked to DCF", ["Base", "Bull", "Bear"])
 
-    dcf_scenarios = build_patent_scenarios(
-        starting_revenue, keytruda_revenue, forecast_years,
-        non_keytruda_growth / 100, pre_cliff_growth / 100,
-        erosion / 100, int(cliff_start_year), as_of.year
-    )
-    selected_revenue_path = (
-        dcf_scenarios[dcf_scenarios["Scenario"] == dcf_scenario]
-        .sort_values("Year")["Total revenue"].tolist()
-    )
-    if len(selected_revenue_path) != forecast_years:
-        selected_revenue_path = [starting_revenue * (1 + 0.03) ** i for i in range(1, forecast_years + 1)]
-        st.warning("Could not construct the selected patent-cliff revenue path; using a 3% illustrative fallback.")
+    st.markdown("#### Product-level EBIT margins")
+    kt_start = min(float(keytruda_revenue), float(starting_revenue))
+    other_start = float(starting_revenue) - kt_start
+    m1, m2, m3 = st.columns(3)
+    kt_margin_pct = m1.number_input("Keytruda EBIT margin (%)", min_value=-10.0, max_value=95.0, value=60.0, step=1.0,
+                                    help="Illustrative. Keytruda is assumed more profitable than the rest of the portfolio.")
+    total_ebit_start = starting_revenue * starting_ebit_margin / 100
+    implied_other = ((total_ebit_start - kt_start * kt_margin_pct / 100) / other_start * 100) if other_start > 0 else starting_ebit_margin
+    implied_other_clipped = float(np.clip(implied_other, -10.0, 60.0))
+    m2.metric("Implied other-products margin", f"{implied_other_clipped:.1f}%")
+    override = m3.checkbox("Override other-products margin", value=False)
+    other_margin_pct = (m3.number_input("Other-products EBIT margin (%)", min_value=-10.0, max_value=60.0,
+                                        value=float(round(implied_other_clipped, 1)), step=1.0, key="other_margin_override")
+                        if override else implied_other_clipped)
+    if implied_other != implied_other_clipped and not override:
+        st.warning("The implied other-products margin was clipped to [-10%, 60%]. Adjust the Keytruda margin or override it.")
+    st.caption("By default the other-products margin is solved so the starting blended margin equals the SEC-based margin above. "
+               "As Keytruda shrinks, the blended margin moves toward the other-products margin.")
 
     st.markdown("#### Capital structure and discount rate")
     c1, c2, c3, c4 = st.columns(4)
@@ -943,7 +1165,7 @@ with tabs[4]:
     default_debt = float(td / 1e9) if pd.notna(td) and td > 0 else 30.0
     default_cash = float(tc / 1e9) if pd.notna(tc) and tc > 0 else 10.0
     c1, c2, c3 = st.columns(3)
-    equity_value = c1.number_input("Market value of equity ($bn)", min_value=1.0, value=default_equity, step=5.0)
+    equity_value = c1.number_input("Market value of equity ($bn)", min_value=1.0, value=max(1.0, default_equity), step=5.0)
     debt_value = c2.number_input("Total debt ($bn)", min_value=0.0, value=default_debt, step=1.0)
     cash_value = c3.number_input("Cash & equivalents ($bn)", min_value=0.0, value=default_cash, step=1.0)
     if pd.isna(market_cap) or pd.isna(td) or pd.isna(tc):
@@ -955,47 +1177,84 @@ with tabs[4]:
     wacc = ((equity_value / total_cap) * (cost_equity_pct / 100) +
             (debt_value / total_cap) * (debt_cost / 100) * (1 - tax)) if total_cap else np.nan
     g = terminal_growth / 100
+    shares = snap.get("shares", np.nan)
+    kt_m, other_m = kt_margin_pct / 100, other_margin_pct / 100
+
+    def dcf_for(path, w=None, tg=None):
+        fc = run_dcf(path, starting_revenue, kt_m, other_m, tax, da_pct / 100, capex_pct / 100, nwc_pct / 100)
+        return fc, discount_fcff(fc["FCFF"].values, wacc if w is None else w, g if tg is None else tg,
+                                 debt_value, cash_value, shares)
 
     if not np.isfinite(wacc) or wacc <= g:
         st.error("WACC must be a valid number greater than the terminal growth rate for the Gordon Growth terminal value.")
     else:
-        rows = []
-        for year in range(1, forecast_years + 1):
-            rev = selected_revenue_path[year - 1]
-            ebit = rev * starting_ebit_margin / 100
-            nopat = ebit * (1 - tax)
-            da = rev * da_pct / 100
-            capex = rev * capex_pct / 100
-            delta_nwc = rev * nwc_pct / 100
-            fcff = nopat + da - capex - delta_nwc
-            rows.append({"Year": as_of.year + year, "Revenue": rev, "EBIT": ebit, "NOPAT": nopat,
-                         "D&A": da, "CapEx": capex, "Change in NWC": delta_nwc, "FCFF": fcff})
-        forecast = pd.DataFrame(rows)
-        forecast["Discount factor"] = [1 / (1 + wacc) ** i for i in range(1, forecast_years + 1)]
-        forecast["PV of FCFF"] = forecast["FCFF"] * forecast["Discount factor"]
-        terminal_value = forecast["FCFF"].iloc[-1] * (1 + g) / (wacc - g)
-        pv_terminal = terminal_value / (1 + wacc) ** forecast_years
-        ev = forecast["PV of FCFF"].sum() + pv_terminal
-        eq_val = ev - (debt_value - cash_value)
-        shares = snap.get("shares", np.nan)
-        price_per_share = eq_val * 1e9 / shares if pd.notna(shares) and shares > 0 else np.nan
+        path_sel = build_path(starting_revenue, keytruda_revenue, forecast_years, base_year, ASSUME, dcf_scenario, scn_params)
+        forecast, res = dcf_for(path_sel)
 
         a, b, c, d = st.columns(4)
         a.metric("WACC", f"{wacc * 100:.2f}%")
-        b.metric("Enterprise value", fmt_bn(ev))
-        c.metric("Equity value", fmt_bn(eq_val))
-        d.metric("Implied value / share", f"${price_per_share:,.2f}" if pd.notna(price_per_share) else "Shares unavailable")
-        money_cols = ["Revenue", "EBIT", "NOPAT", "D&A", "CapEx", "Change in NWC", "FCFF", "PV of FCFF"]
+        b.metric("Enterprise value", fmt_bn(res["ev"]))
+        c.metric("Equity value", fmt_bn(res["eq"]))
+        d.metric("Implied value / share", f"${res['per_share']:,.2f}" if pd.notna(res["per_share"]) else "Shares unavailable")
+        forecast["Discount factor"] = [1 / (1 + wacc) ** i for i in range(1, len(forecast) + 1)]
+        forecast["PV of FCFF"] = forecast["FCFF"] * forecast["Discount factor"]
+        money_cols = ["Revenue", "Keytruda revenue", "EBIT", "NOPAT", "D&A", "CapEx", "Change in NWC", "FCFF", "PV of FCFF"]
         fmt_map = {col: "${:,.2f}B" for col in money_cols}
+        fmt_map["EBIT margin"] = "{:.1%}"
         fmt_map["Discount factor"] = "{:.4f}"
-        st.dataframe(forecast.style.format(fmt_map, na_rep="—"))
-        st.plotly_chart(px.bar(forecast, x="Year", y="FCFF", title="Forecast free cash flow to firm"))
-        st.write(f"Terminal value: **{fmt_bn(terminal_value)}** · Present value of terminal value: **{fmt_bn(pv_terminal)}**")
-        st.caption("The DCF revenue forecast is linked to the selected patent-cliff scenario. EBIT margin, D&A, CapEx, and working-capital assumptions remain simplified and should be researched and refined.")
+        st.dataframe(forecast.style.format(fmt_map, na_rep="—"), hide_index=True)
+        st.plotly_chart(px.bar(forecast, x="Year", y="FCFF", title="Forecast free cash flow to firm"), key="dcf_fcff")
+        st.markdown(esc(f"Terminal value: **{fmt_bn(res['tv'])}** · Present value of terminal value: **{fmt_bn(res['pv_tv'])}**"))
+        st.caption("Year 1 is discounted one full period from the base fiscal year. The terminal value grows the final-year FCFF "
+                   "at the terminal growth rate, so check that the final forecast year is not still in steep Keytruda decline.")
+
+        # ---- Scenario comparison ----
+        st.markdown("#### Scenario comparison (same WACC and terminal growth)")
+        comp_rows = []
+        for name in ("Bull", "Base", "Bear"):
+            fc_s, r_s = dcf_for(build_path(starting_revenue, keytruda_revenue, forecast_years, base_year, ASSUME, name, scn_params))
+            comp_rows.append({"Scenario": name, "Final-year revenue ($bn)": fc_s["Revenue"].iloc[-1],
+                              "Final-year EBIT margin": fc_s["EBIT margin"].iloc[-1],
+                              "Enterprise value ($bn)": r_s["ev"], "Equity value ($bn)": r_s["eq"],
+                              "Value / share ($)": r_s["per_share"]})
+        st.dataframe(pd.DataFrame(comp_rows).style.format(
+            {"Final-year revenue ($bn)": "{:,.1f}", "Final-year EBIT margin": "{:.1%}", "Enterprise value ($bn)": "{:,.1f}",
+             "Equity value ($bn)": "{:,.1f}", "Value / share ($)": "{:,.2f}"}, na_rep="—"), hide_index=True)
+
+        # ---- Sensitivity 1: WACC x terminal growth ----
+        use_ps = pd.notna(res["per_share"])
+        metric_key, unit_label = ("per_share", "value per share ($)") if use_ps else ("eq", "equity value ($bn)")
+        st.markdown(f"#### Sensitivity: WACC vs terminal growth ({unit_label})")
+        wacc_grid = [wacc + d_ for d_ in (-0.02, -0.01, 0.0, 0.01, 0.02)]
+        g_grid = [g + d_ for d_ in (-0.005, 0.0, 0.005)]
+        s1 = pd.DataFrame(
+            [[dcf_for(path_sel, w, tg)[1][metric_key] for tg in g_grid] for w in wacc_grid],
+            index=[f"{w * 100:.1f}%" for w in wacc_grid], columns=[f"g = {tg * 100:.1f}%" for tg in g_grid])
+        s1.index.name = "WACC"
+        st.dataframe(s1.style.format("{:,.2f}", na_rep="—"))
+
+        # ---- Sensitivity 2: Keytruda erosion x non-Keytruda growth ----
+        st.markdown(f"#### Sensitivity: Keytruda erosion vs existing non-Keytruda growth ({unit_label}, {dcf_scenario} case)")
+        er_grid = [0.10, 0.20, 0.30, 0.40, 0.50]
+        ng_grid = [0.01, 0.03, 0.05, 0.07]
+        rows2 = []
+        for er in er_grid:
+            line = []
+            for ng in ng_grid:
+                p2 = build_path(starting_revenue, keytruda_revenue, forecast_years, base_year,
+                                {**ASSUME, "erosion": er, "non_key_growth": ng}, dcf_scenario, scn_params)
+                line.append(dcf_for(p2)[1][metric_key])
+            rows2.append(line)
+        s2 = pd.DataFrame(rows2, index=[f"{e * 100:.0f}%" for e in er_grid],
+                          columns=[f"growth {n * 100:.0f}%" for n in ng_grid])
+        s2.index.name = "Annual erosion"
+        st.dataframe(s2.style.format("{:,.2f}", na_rep="—"))
+        st.caption("Scenario multipliers still apply on top of these grid values. If the valuation swings widely across a table, "
+                   "the conclusion depends heavily on that one assumption.")
     st.caption("This simplified model is sensitive to assumptions. Verify market capitalization, debt, cash, shares outstanding, beta, and all accounting inputs as of a consistent valuation date.")
 
 # ----------------------------- Peer comparison -----------------------------
-with tabs[5]:
+with tabs[5], guarded("Peer comparison"):
     st.subheader("Pharmaceutical peer comparison")
     peer_rows, peer_errors = [], []
 
@@ -1062,7 +1321,7 @@ with tabs[5]:
                        "mrk_peer_comparison.csv", "text/csv")
 
 # ----------------------------- Methodology -----------------------------
-with tabs[6]:
+with tabs[6], guarded("Methodology"):
     st.subheader("Methodology, assumptions & limitations")
     st.markdown("""
 **Data hierarchy**
@@ -1076,56 +1335,70 @@ with tabs[6]:
 - Dividend yield: `trailing-12-month dividends / latest price`
 - CAPM cost of equity: `Risk-free rate + beta × equity risk premium`
 - WACC: `E/(D+E) × cost of equity + D/(D+E) × cost of debt × (1-tax rate)`
+- EBIT (DCF): `Keytruda revenue × Keytruda margin + other revenue × other-products margin`
 - FCFF: `EBIT × (1-tax) + D&A - CapEx - change in NWC`
+- Change in NWC: `NWC percentage × (revenue this year - revenue last year)`
 - Terminal value: `FCFF(n+1) / (WACC - terminal growth)`
 - Equity value: `Enterprise value - debt + cash`
-- EBIT proxy (when operating income is not reported): `Pre-tax income + interest expense`
+- EBIT proxy (when operating income is not reported): `Pre-tax income + interest expense` (missing interest is treated as zero in this proxy only)
+
+**Scenario model**
+- Revenue is split into Keytruda, the existing non-Keytruda portfolio, and new launches / pipeline.
+- Bull: slower biosimilar penetration and stronger replacement-product growth. Base: moderate erosion and continued growth elsewhere. Bear: faster biosimilar penetration and weaker replacement growth. These are narratives, not predictions; the multipliers are editable and not evidence-based estimates.
+- The Keytruda input and the SEC total revenue must refer to the same fiscal year; the app warns when they differ.
+- The DCF includes a WACC vs terminal-growth table, an erosion vs growth table, and a Bull/Base/Bear comparison.
 
 **Revenue forecast models**
 - Target: next quarter's revenue. Quarterly figures come from SEC filings; Q4 is the full-year figure minus the nine-month year-to-date figure.
-- Seasonal YoY (baseline): same quarter last year × (1 + latest YoY growth).
-- Neural network: small MLP predicting log growth versus the same quarter last year, using scale-free features (QoQ and YoY growth, R&D / revenue, net margin, next-quarter seasonality dummies). The log-growth target is standardized.
+- Naive baseline: next quarter equals the latest quarter. Seasonal YoY baseline: same quarter last year × (1 + latest YoY growth).
+- Neural network (experimental): small MLP predicting log growth versus the same quarter last year, using scale-free features (QoQ and YoY growth, R&D / revenue, net margin, next-quarter seasonality dummies). The log-growth target is standardized. It is an experiment, not the preferred forecast.
 - Holt-Winters (damped trend, multiplicative seasonality) and SARIMA(0,1,1)(0,1,1,4) are time-series models; SARIMA is fitted on log revenue. Both require `statsmodels`.
-- Each held-out quarter is forecast walk-forward: models are refit on the most recent 32 quarters known at that time. The latest 20% of quarters (at least four) are held out.
+- Each held-out quarter is forecast walk-forward: models are refit on the most recent 32 quarters known at that time. The latest 20% of quarters (at least four) are held out; the actual test dates are shown in the app.
 
 **Data handling**
-- Missing values are never filled with zeros, forward-fills or interpolation in the financial tables. Gaps display as "—". (The neural network imputes missing feature values with the training median.)
+- Missing values are never filled with zeros, forward-fills or interpolation in the financial tables. Gaps display as "—". Exceptions: the EBIT proxy treats missing interest expense as zero, the cumulative-return calculation treats the first undefined daily return as zero, and the neural network imputes missing feature values with the training median.
+- The data-quality table shows whether operating income came from SEC XBRL or a calculated proxy, the filing date, and lets you compare a year against the 10-K.
 - Revenue and EBIT margin in the DCF come from the same fiscal year.
 
 **Important limitations**
 - Patent expiration and biosimilar launch dates are legal and commercial uncertainties; verify the specific patents, geographies, and litigation status from primary sources.
 - The patent-cliff model is a simplified revenue bridge, not a pharmaceutical product-level forecast.
 - The DCF is a teaching model. It should be improved with explicit product/segment forecasts, margin drivers, tax assumptions, and a consistent balance-sheet bridge.
-- The forecast comparison uses a small sample and a short test window; treat it as exploratory, not predictive evidence.
+- The forecast comparison uses a small sample and a short test window; treat it as exploratory, not predictive evidence. A simpler seasonal model may be more reliable than the neural network.
 - Yahoo Finance data are not guaranteed to be complete or stable. SEC XBRL tags may require manual reconciliation to reported statements.
 - Historical stock returns are not forecasts of future returns.
 - Do not treat the output as a buy/sell recommendation.
 """)
     st.markdown("**Suggested sources:** SEC EDGAR company filings (CIK 0000310158), Merck investor relations, Yahoo Finance, and FRED.")
-    st.code("pip install -U streamlit yfinance pandas numpy plotly requests scikit-learn statsmodels\nstreamlit run app.py",
+    st.code("pip install -U streamlit yfinance pandas numpy plotly requests scikit-learn statsmodels jinja2\nstreamlit run app.py",
             language="bash")
 
 # ----------------------------- Revenue Forecast -----------------------------
-with tabs[7]:
-    st.subheader("Revenue forecast: Holt-Winters, Seasonal YoY, SARIMA and Neural Network (exploratory)")
-    st.markdown("Compares Holt-Winters (Holt), a seasonal YoY baseline, SARIMA and a small neural network at "
+with tabs[7], guarded("Revenue Forecast"):
+    st.subheader("Revenue forecast: Naive, Seasonal YoY, Holt-Winters, SARIMA and Neural Network (exploratory)")
+    st.markdown("Compares two baselines (naive and seasonal YoY), Holt-Winters, SARIMA and a small experimental neural network at "
                 "predicting **next quarter's revenue** from SEC quarterly filings, using a walk-forward "
                 "hold-out of the most recent quarters.")
-    if sec_q_df.empty:
+    if sec_q_df is None or sec_q_df.empty:
         st.warning("SEC quarterly data could not be loaded, so the forecast comparison is unavailable.")
     else:
         try:
             with st.spinner("Fitting models..."):
-                metrics_df, predictions_df, next_quarter_df = run_ml_forecast(sec_q_df)
+                metrics_df, predictions_df, next_quarter_df, fc_info = run_ml_forecast(sec_q_df)
         except ValueError as e:
             st.warning(str(e))
         except Exception as e:
-            st.error(f"Forecast failed: {e}")
+            st.error(f"Forecast failed: {type(e).__name__}: {e}")
+            st.exception(e)
         else:
-            st.markdown("#### Hold-out accuracy (lower is better; Seasonal YoY is the benchmark to beat)")
-            st.dataframe(metrics_df.style.format(
-                {"RMSE ($bn)": "{:.2f}", "MAE ($bn)": "{:.2f}", "MAPE (%)": "{:.1f}", "R-squared": "{:.2f}"}, na_rep="—"),
-                hide_index=True)
+            st.info(f"Test period: {fc_info['n_test']} quarters, {fc_info['test_start']} to {fc_info['test_end']} "
+                    f"(latest 20% of {fc_info['n_total']} usable quarters, at least four). Each quarter is forecast using only the "
+                    f"previous {fc_info['train_window']} quarters known at that time.")
+            st.markdown("#### Hold-out accuracy (lower is better; beat both baselines before trusting a model)")
+            st.dataframe(styled(metrics_df, {"RMSE ($bn)": "{:.2f}", "MAE ($bn)": "{:.2f}", "MAPE (%)": "{:.1f}",
+                                             "R-squared": "{:.2f}", "RMSE vs Seasonal YoY (x)": "{:.2f}"}),
+                         hide_index=True)
+            st.caption("'RMSE vs Seasonal YoY' below 1.00 means the model beat the seasonal baseline on this test window.")
 
             actual_df = (predictions_df.drop_duplicates("Target quarter end")
                          [["Target quarter end", "Actual revenue ($bn)"]]
@@ -1133,6 +1406,8 @@ with tabs[7]:
             actual_df["Model"] = "Actual"
             model_options = metrics_df["Model"].tolist()
             shown_models = st.multiselect("Models to plot", model_options, default=model_options)
+            if not shown_models:
+                st.info("Select at least one model to compare against the actual values.")
             pred_df = predictions_df[predictions_df["Model"].isin(shown_models)].rename(
                 columns={"Predicted revenue ($bn)": "Revenue ($bn)"})[
                 ["Target quarter end", "Model", "Revenue ($bn)"]]
@@ -1143,15 +1418,19 @@ with tabs[7]:
                             key="ml_forecast_chart")
 
             with st.expander("Check the quarterly revenue data used (compare with Merck's 10-K/10-Q)"):
-                st.dataframe((sec_q_df[["Revenue"]].dropna() / 1e9).tail(16).style.format("${:,.2f}B"))
+                if "Revenue" in sec_q_df.columns:
+                    st.dataframe((sec_q_df[["Revenue"]].dropna() / 1e9).tail(16).style.format("${:,.2f}B"))
+                else:
+                    st.info("No 'Revenue' column found in the quarterly data.")
 
             st.markdown("#### Next-quarter revenue forecast")
-            st.dataframe(next_quarter_df.style.format({"Next-quarter revenue forecast ($bn)": "${:,.2f}B"}),
-                         hide_index=True)
+            st.dataframe(styled(next_quarter_df, {"Next-quarter revenue forecast ($bn)": "${:,.2f}B"}), hide_index=True)
             st.download_button("Download hold-out predictions CSV",
                                predictions_df.to_csv(index=False).encode(), "mrk_forecast_predictions.csv", "text/csv")
-            st.caption("Small sample, short test window, no hyperparameter tuning. The neural network is trained on "
-                       "log YoY growth and is noisy with few quarters. Not investment advice.")
+            st.caption("Small sample, short test window, no hyperparameter tuning. The neural network is an experiment, trained on "
+                       "log YoY growth, and is noisy with few quarters; a simpler seasonal model may be more reliable for quarterly "
+                       "pharmaceutical revenue. Not investment advice.")
 
 st.markdown("---")
-st.caption(f"Built for educational use · Valuation date selected: {as_of.isoformat()} · Data retrieval is subject to provider availability and API terms.")
+_as_of_txt = as_of.isoformat() if hasattr(as_of, "isoformat") else str(as_of)
+st.caption(f"Built for educational use · Valuation date selected: {_as_of_txt} · Data retrieval is subject to provider availability and API terms.")
