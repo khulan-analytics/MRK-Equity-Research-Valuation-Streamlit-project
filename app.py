@@ -54,6 +54,20 @@ SCENARIO_NARRATIVES = {
 # (erosion multiplier, change in non-Keytruda growth in percentage points, pipeline multiplier)
 SCENARIO_DEFAULTS = {"Bull": (0.6, 1.0, 1.5), "Base": (1.0, 0.0, 1.0), "Bear": (1.5, -2.0, 0.5)}
 
+# Named launch assets. ILLUSTRATIVE placeholders: replace every number with a sourced estimate and record the source.
+# Money in $bn. pos = probability of technical and regulatory success; margin = EBIT margin once launched;
+# dev_cost = annual development spend before launch.
+LAUNCH_DEFAULT_PRODUCTS = pd.DataFrame([
+    {"name": "CD388 (Cidara, flu prevention)", "launch_year": 2029, "peak": 3.0, "years_to_peak": 6,
+     "pos": 0.60, "margin": 0.50, "dev_cost": 0.40, "source": "Illustrative placeholder - replace"},
+    {"name": "TERN-701 (Terns, CML)", "launch_year": 2030, "peak": 4.0, "years_to_peak": 6,
+     "pos": 0.45, "margin": 0.55, "dev_cost": 0.50, "source": "Illustrative placeholder - replace"},
+])
+# Scenario levers: probability multiplier, peak-sales multiplier, launch delay in years
+LAUNCH_SCENARIOS = {"Bull": (1.15, 1.30, 0), "Base": (1.00, 1.00, 0), "Bear": (0.70, 0.60, 1)}
+SRC_NAMED, SRC_GENERIC, SRC_BOTH = ("Named launch assets only", "Generic pipeline assumption only",
+                                    "Generic + named launch assets")
+
 st.title("Merck & Co. (MRK) | Equity Research & Valuation")
 st.caption("Educational research tool. Not investment advice. Market and filing data may be delayed or revised.")
 
@@ -69,15 +83,22 @@ with st.sidebar:
     sec_email = st.text_input("Your email for SEC requests", value="", placeholder="you@university.edu",
                               help="The SEC asks every automated client to identify itself. A placeholder address may be blocked.")
     st.markdown("---")
-    as_of = st.date_input("Valuation date", value=date.today())
+    as_of = st.date_input("Valuation date", value=date.today(),
+                          help="The DCF discounts cash flows to this date. Only the part of each fiscal year after this date is counted.")
     st.markdown("---")
     st.subheader("DCF assumptions")
-    forecast_years = st.slider("Forecast horizon (years)", 5, 10, 5)
+    forecast_years = st.slider("Forecast horizon (years after last reported fiscal year)", 5, 10, 10,
+                               help="Use 10 so new launches finish ramping and Keytruda erosion has played out before the terminal value.")
     risk_free_manual = st.number_input("Risk-free rate (%)", min_value=0.0, max_value=15.0, value=4.2, step=0.1)
     equity_risk_premium = st.number_input("Equity risk premium (%)", min_value=0.0, max_value=15.0, value=5.0, step=0.1)
     cost_of_debt = st.number_input("Pre-tax cost of debt (%)", min_value=0.0, max_value=20.0, value=4.5, step=0.1)
     tax_rate = st.slider("Marginal tax rate (%)", 0, 40, 15)
     terminal_growth = st.number_input("Terminal growth rate (%)", min_value=0.0, max_value=6.0, value=2.5, step=0.1)
+    mid_year = st.checkbox("Mid-year discounting", value=True,
+                           help="Assumes cash flows arrive evenly through each year instead of on December 31.")
+    normalize_tv = st.checkbox("Normalize terminal-year cash flow", value=True,
+                               help="Rebuilds the first terminal-year cash flow at the terminal growth rate with CapEx at least equal to "
+                                    "D&A and working capital tied to growth, instead of growing the last forecast year's FCFF.")
     st.markdown("---")
     st.subheader("Patent-cliff assumptions")
     keytruda_revenue = st.number_input(
@@ -93,9 +114,14 @@ with st.sidebar:
     erosion = st.number_input("Annual Keytruda erosion after cliff begins (%)", min_value=0.0, max_value=80.0, value=25.0, step=1.0)
     cliff_start_year = st.number_input("First erosion year", min_value=2026, max_value=2035, value=2029, step=1)
     st.markdown("**Replacement revenue (new launches & pipeline)**")
-    pipeline_y1 = st.number_input("Pipeline / new-launch revenue in year 1 ($bn)", min_value=0.0, value=2.0, step=0.5,
-                                  help="Illustrative. Revenue from products not yet in the existing portfolio.")
-    pipeline_growth = st.number_input("Pipeline revenue growth per year (%)", min_value=-20.0, max_value=100.0, value=35.0, step=5.0)
+    rev_source = st.selectbox(
+        "Replacement-revenue source", [SRC_NAMED, SRC_GENERIC, SRC_BOTH], index=0,
+        help="Named launch assets are risk-adjusted by probability of success (edit them in the Patent cliff tab). "
+             "The generic assumption below is an unsourced growth curve. Choosing both can double count, so lower the generic "
+             "figure to represent only pipeline beyond the named assets.")
+    pipeline_y1 = st.number_input("Generic pipeline revenue in year 1 ($bn)", min_value=0.0, value=2.0, step=0.5,
+                                  help="Illustrative. Used only when the source above includes the generic assumption.")
+    pipeline_growth = st.number_input("Generic pipeline revenue growth per year (%)", min_value=-20.0, max_value=100.0, value=35.0, step=5.0)
     with st.expander("Scenario multipliers (Bull / Base / Bear)"):
         st.caption("Each scenario adjusts the base assumptions above. These are narratives, not predictions.")
         scn_params = {}
@@ -105,7 +131,7 @@ with st.sidebar:
             scn_params[_name] = {
                 "erosion_mult": _c1.number_input("Erosion x", min_value=0.0, max_value=3.0, value=_em, step=0.1, key=f"scn_em_{_name}"),
                 "growth_adj": _c2.number_input("Growth +/- pts", min_value=-10.0, max_value=10.0, value=_ga, step=0.5, key=f"scn_ga_{_name}"),
-                "pipeline_mult": _c3.number_input("Pipeline x", min_value=0.0, max_value=3.0, value=_pm, step=0.1, key=f"scn_pm_{_name}"),
+                "pipeline_mult": _c3.number_input("Generic pipeline x", min_value=0.0, max_value=3.0, value=_pm, step=0.1, key=f"scn_pm_{_name}"),
             }
     st.caption("Patent timing and biosimilar entry are uncertain. Treat the erosion rate and start year as scenarios, not facts.")
 
@@ -773,70 +799,173 @@ def run_ml_forecast(quarterly_df):
     return metrics_df, predictions_df, next_quarter_df, info
 
 
-# ----------------------------- Scenario + DCF model -----------------------------
-def build_path(total_revenue, keytruda_rev, years, base_year, a, scenario, sp):
+# ----------------------------- Risk-adjusted launch model (named pipeline assets) -----------------------------
+def ramp(years_since_launch, years_to_peak):
+    """S-curve from 0 to 1 (smoothstep); zero before launch. Peak is reached in the year_to_peak-th year of sales."""
+    if years_since_launch < 0:
+        return 0.0
+    x = min(1.0, (years_since_launch + 1) / max(1.0, float(years_to_peak)))
+    return 3 * x ** 2 - 2 * x ** 3
+
+
+def products_from_df(df):
+    """Clean the editable products table into a list of dicts; rows with missing or invalid values are skipped."""
+    products = []
+    if df is None:
+        return products
+    for _, r in df.iterrows():
+        name = str(r.get("name") or "").strip()
+        if not name or name.lower() == "nan":
+            continue
+        try:
+            products.append({
+                "name": name,
+                "launch_year": int(r["launch_year"]),
+                "peak": max(0.0, float(r["peak"])),
+                "years_to_peak": max(1, int(r["years_to_peak"])),
+                "pos": min(1.0, max(0.0, float(r["pos"]))),
+                "margin": min(1.0, float(r["margin"])),
+                "dev_cost": max(0.0, float(r["dev_cost"])),
+            })
+        except (TypeError, ValueError):
+            continue
+    return products
+
+
+LAUNCH_COLUMNS = ["Scenario", "Year", "Product", "Unrisked revenue", "Risk-adjusted revenue",
+                  "Development cost", "Risk-adjusted EBIT"]
+
+
+def build_launch_revenue(products, years, base_year, scenario="Base", scenarios=None):
     """
-    Revenue path for one scenario ($bn). Splits revenue into Keytruda, the existing non-Keytruda portfolio
-    and new launches / pipeline. `a` holds base assumptions (fractions); `sp` the scenario multipliers.
+    Probability-weighted launch revenue and EBIT by product and year ($bn).
+    Revenue is multiplied by the probability of success. Development spend before launch is NOT risk-weighted,
+    because it is spent whether or not the drug succeeds.
+    """
+    scenarios = scenarios or LAUNCH_SCENARIOS
+    pos_m, peak_m, delay = scenarios[scenario]
+    rows = []
+    for p in products:
+        pos = min(1.0, p["pos"] * pos_m)
+        launch = p["launch_year"] + int(delay)
+        for i in range(1, years + 1):
+            yr = base_year + i
+            unrisked = p["peak"] * peak_m * ramp(yr - launch, p["years_to_peak"])
+            risked = pos * unrisked
+            dev = p["dev_cost"] if yr < launch else 0.0
+            rows.append({"Scenario": scenario, "Year": yr, "Product": p["name"],
+                         "Unrisked revenue": unrisked, "Risk-adjusted revenue": risked,
+                         "Development cost": dev, "Risk-adjusted EBIT": risked * p["margin"] - dev})
+    return pd.DataFrame(rows, columns=LAUNCH_COLUMNS)
+
+
+# ----------------------------- Scenario + DCF model -----------------------------
+def build_path(total_revenue, keytruda_rev, years, base_year, a, scenario, sp, launch=None, use_generic=True):
+    """
+    Revenue path for one scenario ($bn). Splits revenue into Keytruda, the existing non-Keytruda portfolio,
+    a generic pipeline curve and named launch assets. `a` holds base assumptions (fractions); `sp` the scenario
+    multipliers; `launch` is the output of build_launch_revenue for this scenario (or None).
     """
     s = sp[scenario]
     erosion_rate = min(0.85, max(0.0, a["erosion"] * s["erosion_mult"]))
     other_growth = a["non_key_growth"] + s["growth_adj"] / 100
-    kt = keytruda_rev
-    other = max(0.0, total_revenue - keytruda_rev)
+    kt = min(float(keytruda_rev), float(total_revenue))
+    other = max(0.0, total_revenue - kt)
+    if launch is not None and not launch.empty:
+        by_year = launch.groupby("Year")[["Risk-adjusted revenue", "Risk-adjusted EBIT"]].sum()
+    else:
+        by_year = pd.DataFrame({"Risk-adjusted revenue": pd.Series(dtype=float),
+                                "Risk-adjusted EBIT": pd.Series(dtype=float)})
     rows = []
     for i in range(1, years + 1):
         yr = base_year + i
         other *= (1 + other_growth)
         kt *= (1 + a["pre_growth"]) if yr < a["cliff_year"] else (1 - erosion_rate)
-        pipe = a["pipe_y1"] * (1 + a["pipe_growth"]) ** (i - 1) * s["pipeline_mult"]
+        generic = a["pipe_y1"] * (1 + a["pipe_growth"]) ** (i - 1) * s["pipeline_mult"] if use_generic else 0.0
+        named = float(by_year["Risk-adjusted revenue"].get(yr, 0.0))
+        named_ebit = float(by_year["Risk-adjusted EBIT"].get(yr, 0.0))
         rows.append({"Scenario": scenario, "Year": yr, "Keytruda": kt,
-                     "Existing non-Keytruda": other, "Pipeline / new launches": pipe,
-                     "Total revenue": kt + other + pipe, "Keytruda erosion": erosion_rate})
+                     "Existing non-Keytruda": other, "Generic pipeline": generic, "Named launch assets": named,
+                     "Pipeline / new launches": generic + named,
+                     "Total revenue": kt + other + generic + named,
+                     "Launch EBIT": named_ebit, "Keytruda erosion": erosion_rate})
     return pd.DataFrame(rows)
-
-
-def build_patent_scenarios(total_revenue, keytruda_rev, years, base_year, a, sp):
-    return pd.concat([build_path(total_revenue, keytruda_rev, years, base_year, a, name, sp)
-                      for name in ("Bull", "Base", "Bear")], ignore_index=True)
 
 
 def run_dcf(path, starting_revenue, kt_margin, other_margin, tax, da_pct, capex_pct, nwc_pct):
     """
-    FCFF by year. Change in NWC = (revenue this year - revenue last year) x NWC percentage, so it responds to
-    revenue growth (and releases cash when revenue shrinks). EBIT is built from product-level margins, so the
-    blended margin moves as Keytruda shrinks. All percentages are fractions.
+    FCFF by year. EBIT = Keytruda x Keytruda margin + (existing + generic pipeline) x other-products margin
+    + named-launch-asset EBIT (already net of development cost). Change in NWC = (revenue this year - revenue last year)
+    x NWC percentage, so it responds to revenue growth and releases cash when revenue shrinks. All percentages are fractions.
     """
     rows, prev = [], starting_revenue
     for _, r in path.sort_values("Year").iterrows():
         rev = float(r["Total revenue"])
         kt = float(r["Keytruda"])
-        other = rev - kt
-        ebit = kt * kt_margin + other * other_margin
+        other_base = float(r["Existing non-Keytruda"]) + float(r["Generic pipeline"])
+        named_ebit = float(r["Launch EBIT"])
+        ebit = kt * kt_margin + other_base * other_margin + named_ebit
         nopat = ebit * (1 - tax)
         da, capex = rev * da_pct, rev * capex_pct
         delta_nwc = (rev - prev) * nwc_pct
-        rows.append({"Year": int(r["Year"]), "Revenue": rev, "Keytruda revenue": kt, "EBIT": ebit,
-                     "EBIT margin": ebit / rev if rev else np.nan, "NOPAT": nopat, "D&A": da, "CapEx": capex,
-                     "Change in NWC": delta_nwc, "FCFF": nopat + da - capex - delta_nwc})
+        rows.append({"Year": int(r["Year"]), "Revenue": rev, "Keytruda revenue": kt, "Named-asset EBIT": named_ebit,
+                     "EBIT": ebit, "EBIT margin": ebit / rev if rev else np.nan, "NOPAT": nopat, "D&A": da,
+                     "CapEx": capex, "Change in NWC": delta_nwc, "FCFF": nopat + da - capex - delta_nwc})
         prev = rev
     return pd.DataFrame(rows)
 
 
-def discount_fcff(fcff, wacc, g, debt, cash, shares):
-    """Gordon-growth DCF. Returns NaNs when WACC <= g."""
+def cash_flow_timing(years, valuation_date, mid_year):
+    """
+    Discount timing for each forecast fiscal year (fiscal year ends December 31).
+    Only the part of a year after the valuation date is counted; years that ended before it are dropped (weight 0)
+    because that cash is already in the balance sheet.
+    """
+    val = pd.Timestamp(valuation_date)
+    rows = []
+    for yr in years:
+        t_end = (pd.Timestamp(int(yr), 12, 31) - val).days / 365.25
+        share = min(1.0, max(0.0, t_end))
+        period = t_end - share / 2 if mid_year else t_end
+        rows.append({"Year": int(yr), "Share of year included": share, "Years to year-end": t_end,
+                     "Discount period": period})
+    return pd.DataFrame(rows)
+
+
+def terminal_fcff(last, g, tax, da_pct, capex_pct, nwc_pct, normalize):
+    """
+    First cash flow after the forecast. Normalized: revenue grows at g, the final-year blended margin is kept,
+    CapEx is at least D&A, and working-capital investment is tied to growth at g (not to the final-year swing).
+    """
+    if not normalize:
+        return float(last["FCFF"]) * (1 + g)
+    rev_n = float(last["Revenue"])
+    rev_next = rev_n * (1 + g)
+    nopat = rev_next * float(last["EBIT margin"]) * (1 - tax)
+    da = rev_next * da_pct
+    capex = rev_next * max(capex_pct, da_pct)
+    delta_nwc = (rev_next - rev_n) * nwc_pct
+    return nopat + da - capex - delta_nwc
+
+
+def discount_fcff(fcff, wacc, g, debt, cash, shares_bn, timing, tv_cash_flow, tv_time, extra_claims=0.0):
+    """Gordon-growth DCF discounted to the valuation date. Returns NaNs when WACC <= g or the horizon is already past."""
+    out = {"pv_fcff": np.nan, "tv": np.nan, "pv_tv": np.nan, "ev": np.nan, "eq": np.nan, "per_share": np.nan,
+           "tv_pct": np.nan, "tv_ebitda": np.nan}
     fcff = np.asarray(fcff, dtype=float)
-    out = {"pv_fcff": np.nan, "tv": np.nan, "pv_tv": np.nan, "ev": np.nan, "eq": np.nan, "per_share": np.nan}
-    if not np.isfinite(wacc) or wacc <= g or len(fcff) == 0:
+    if (not np.isfinite(wacc) or wacc <= g or len(fcff) == 0 or not np.isfinite(tv_cash_flow)
+            or timing["Years to year-end"].iloc[-1] <= 0):
         return out
-    factors = np.array([(1 + wacc) ** -(i + 1) for i in range(len(fcff))])
-    out["pv_fcff"] = float((fcff * factors).sum())
-    out["tv"] = float(fcff[-1] * (1 + g) / (wacc - g))
-    out["pv_tv"] = out["tv"] * float(factors[-1])
+    share = timing["Share of year included"].to_numpy(dtype=float)
+    period = timing["Discount period"].to_numpy(dtype=float)
+    out["pv_fcff"] = float((fcff * share * (1 + wacc) ** -period).sum())
+    out["tv"] = float(tv_cash_flow / (wacc - g))
+    out["pv_tv"] = out["tv"] * float((1 + wacc) ** -max(0.0, tv_time))
     out["ev"] = out["pv_fcff"] + out["pv_tv"]
-    out["eq"] = out["ev"] - (debt - cash)
-    if pd.notna(shares) and shares > 0:
-        out["per_share"] = out["eq"] * 1e9 / shares
+    out["eq"] = out["ev"] - debt + cash - extra_claims
+    out["tv_pct"] = out["pv_tv"] / out["ev"] if out["ev"] else np.nan
+    if pd.notna(shares_bn) and shares_bn > 0:
+        out["per_share"] = out["eq"] / shares_bn
     return out
 
 
@@ -912,6 +1041,24 @@ ASSUME = {
     "pipe_y1": float(pipeline_y1),
     "pipe_growth": pipeline_growth / 100,
 }
+
+# Launch-model inputs: defaults here, replaced by the editable table in the Patent cliff tab
+launch_products = products_from_df(LAUNCH_DEFAULT_PRODUCTS)
+launch_scn = dict(LAUNCH_SCENARIOS)
+
+
+def make_path(total_revenue, keytruda_rev, scenario, assume=None):
+    """Scenario revenue path using the replacement-revenue source chosen in the sidebar."""
+    launch = None
+    if rev_source != SRC_GENERIC:
+        launch = build_launch_revenue(launch_products, forecast_years, base_year, scenario, launch_scn)
+    return build_path(total_revenue, keytruda_rev, forecast_years, base_year, assume or ASSUME, scenario,
+                      scn_params, launch=launch, use_generic=(rev_source != SRC_NAMED))
+
+
+def make_all_paths(total_revenue, keytruda_rev):
+    return pd.concat([make_path(total_revenue, keytruda_rev, n) for n in ("Bull", "Base", "Bear")], ignore_index=True)
+
 
 tabs = st.tabs(["Overview", "Market data", "Financial statements", "Patent cliff",
                 "DCF valuation", "Peer comparison", "Methodology", "Revenue Forecast"])
@@ -1032,10 +1179,41 @@ with tabs[2], guarded("Financial statements"):
 with tabs[3], guarded("Patent cliff"):
     st.subheader("Keytruda patent-cliff scenario model")
     st.markdown(
-        "This module splits Merck's revenue into **Keytruda**, the **existing non-Keytruda portfolio** and "
-        "**new launches / pipeline**, then applies explicit scenario assumptions. The Keytruda starting revenue is a "
-        "user-editable input: verify it against Merck's annual report."
+        "This module splits Merck's revenue into **Keytruda**, the **existing non-Keytruda portfolio**, a **generic pipeline** "
+        "curve and **named launch assets** (risk-adjusted by probability of success), then applies explicit scenario "
+        "assumptions. The Keytruda starting revenue is a user-editable input: verify it against Merck's annual report."
     )
+
+    with st.expander("Named launch assets (risk-adjusted)", expanded=False):
+        st.caption("Edit every value and write the source of each estimate in the last column. Money in $bn. "
+                   "PoS = probability of technical and regulatory success; revenue is multiplied by PoS, while pre-launch "
+                   "development cost is not. The defaults are illustrative placeholders, not estimates. Add or delete rows as needed.")
+        edited_products = st.data_editor(
+            LAUNCH_DEFAULT_PRODUCTS, num_rows="dynamic", key="launch_editor", hide_index=True,
+            column_config={
+                "name": st.column_config.TextColumn("Product"),
+                "launch_year": st.column_config.NumberColumn("Launch year", min_value=2025, max_value=2045, step=1, format="%d"),
+                "peak": st.column_config.NumberColumn("Peak sales ($bn)", min_value=0.0, step=0.5),
+                "years_to_peak": st.column_config.NumberColumn("Years to peak", min_value=1, max_value=15, step=1, format="%d"),
+                "pos": st.column_config.NumberColumn("PoS (0-1)", min_value=0.0, max_value=1.0, step=0.05),
+                "margin": st.column_config.NumberColumn("EBIT margin (0-1)", min_value=-1.0, max_value=1.0, step=0.05),
+                "dev_cost": st.column_config.NumberColumn("Dev cost / yr pre-launch ($bn)", min_value=0.0, step=0.1),
+                "source": st.column_config.TextColumn("Source"),
+            })
+        launch_products = products_from_df(edited_products)
+        st.markdown("**Launch scenario levers**")
+        lc = st.columns(3)
+        for col, (name, (pm0, km0, dl0)) in zip(lc, LAUNCH_SCENARIOS.items()):
+            col.markdown(f"**{name}**")
+            pm = col.number_input("PoS x", min_value=0.0, max_value=2.0, value=pm0, step=0.05, key=f"lsc_pm_{name}")
+            km = col.number_input("Peak sales x", min_value=0.0, max_value=3.0, value=km0, step=0.05, key=f"lsc_km_{name}")
+            dl = col.number_input("Launch delay (yrs)", min_value=0, max_value=5, value=dl0, step=1, key=f"lsc_dl_{name}")
+            launch_scn[name] = (pm, km, int(dl))
+        if rev_source == SRC_GENERIC:
+            st.info("The sidebar is set to the generic pipeline assumption, so these assets are not used in the revenue bridge or DCF.")
+        elif not launch_products:
+            st.warning("No valid launch assets are defined.")
+
     pc_revenue_bn = latest_revenue_bn if sec_revenue_ok else 60.0
     if not sec_revenue_ok:
         st.warning("SEC revenue could not be read; using an illustrative total-revenue starting value of \\$60B. "
@@ -1052,7 +1230,7 @@ with tabs[3], guarded("Patent cliff"):
     if keytruda_revenue >= pc_revenue_bn:
         st.warning("Keytruda revenue input is greater than or equal to total company revenue. Check the reporting year and units.")
 
-    scenarios = build_patent_scenarios(pc_revenue_bn, keytruda_revenue, forecast_years, base_year, ASSUME, scn_params)
+    scenarios = make_all_paths(pc_revenue_bn, keytruda_revenue)
 
     st.markdown("#### Scenario narratives and parameters")
     ncols = st.columns(3)
@@ -1061,8 +1239,13 @@ with tabs[3], guarded("Patent cliff"):
         er = min(0.85, ASSUME["erosion"] * sp["erosion_mult"])
         col.markdown(f"**{name}**")
         col.caption(SCENARIO_NARRATIVES[name])
-        col.write(f"Erosion: {er * 100:.0f}%/yr · Existing growth: {ASSUME['non_key_growth'] * 100 + sp['growth_adj']:.1f}% · "
-                  f"Pipeline x{sp['pipeline_mult']:.1f}")
+        lines = [f"Erosion: {er * 100:.0f}%/yr · Existing growth: {ASSUME['non_key_growth'] * 100 + sp['growth_adj']:.1f}%"]
+        if rev_source != SRC_NAMED:
+            lines.append(f"Generic pipeline x{sp['pipeline_mult']:.1f}")
+        if rev_source != SRC_GENERIC:
+            pm, km, dl = launch_scn[name]
+            lines.append(f"Launch PoS x{pm:.2f} · peak x{km:.2f} · delay {dl}y")
+        col.write(" · ".join(lines))
 
     fig = px.line(scenarios, x="Year", y="Total revenue", color="Scenario", markers=True,
                   title="Projected total revenue by patent-cliff scenario")
@@ -1070,11 +1253,24 @@ with tabs[3], guarded("Patent cliff"):
     st.plotly_chart(fig, key="pc_total")
 
     view = st.selectbox("Show revenue composition for", ["Base", "Bull", "Bear"], key="pc_view")
-    comp = (scenarios[scenarios["Scenario"] == view]
-            [["Year", "Keytruda", "Existing non-Keytruda", "Pipeline / new launches"]]
-            .melt("Year", var_name="Component", value_name="Revenue ($bn)"))
+    comp_cols = ["Keytruda", "Existing non-Keytruda", "Generic pipeline", "Named launch assets"]
+    view_df = scenarios[scenarios["Scenario"] == view]
+    comp_cols = [c for c in comp_cols if view_df[c].abs().sum() > 0 or c in ("Keytruda", "Existing non-Keytruda")]
+    comp = view_df[["Year"] + comp_cols].melt("Year", var_name="Component", value_name="Revenue ($bn)")
     st.plotly_chart(px.bar(comp, x="Year", y="Revenue ($bn)", color="Component",
                            title=f"{view} case: what replaces Keytruda revenue"), key="pc_comp")
+
+    if rev_source != SRC_GENERIC and launch_products:
+        launch_view = build_launch_revenue(launch_products, forecast_years, base_year, view, launch_scn)
+        st.markdown(f"#### Named launch assets: {view} case")
+        lcol1, lcol2 = st.columns(2)
+        lcol1.plotly_chart(px.bar(launch_view, x="Year", y="Risk-adjusted revenue", color="Product", barmode="stack",
+                                  title="Risk-adjusted revenue ($bn)"), key="pc_launch_rev")
+        lcol2.plotly_chart(px.bar(launch_view, x="Year", y="Risk-adjusted EBIT", color="Product", barmode="stack",
+                                  title="Risk-adjusted EBIT, net of development cost ($bn)"), key="pc_launch_ebit")
+        with st.expander("Launch model detail"):
+            st.dataframe(launch_view.drop(columns="Scenario").style.format(
+                {c: "{:,.2f}" for c in LAUNCH_COLUMNS[3:]}, na_rep="—"), hide_index=True)
 
     st.dataframe(scenarios.pivot(index="Year", columns="Scenario", values="Total revenue")
                  .style.format("${:,.1f}B", na_rep="—"))
@@ -1082,7 +1278,7 @@ with tabs[3], guarded("Patent cliff"):
                        "mrk_patent_scenarios.csv", "text/csv")
     st.caption("This is a simplified scenario model, not a company forecast. Scenario multipliers are narrative assumptions, "
                "not evidence-based estimates: replace them with research on biosimilar timing, pricing, market share and "
-               "Merck's pipeline. It does not model product-level launches, geographic patent differences, litigation outcomes, "
+               "Merck's pipeline. It does not model geographic patent differences, litigation outcomes, "
                "or volume/price dynamics.")
 
 # ----------------------------- DCF valuation -----------------------------
@@ -1110,6 +1306,8 @@ with tabs[4], guarded("DCF valuation"):
         st.info(f"Starting EBIT margin source: FY{row.name.year} · {qrow['Operating income source']} · "
                 f"filed {qrow['Operating income filed'] if pd.notna(qrow['Operating income filed']) else 'n/a'} · "
                 f"reconciled to the 10-K: {'yes' if reconciled else 'no (see Financial statements tab)'}")
+        st.caption("GAAP operating income includes one-off items such as acquired in-process R&D charges from acquisitions. "
+                   "If the base year contains large charges, the starting margin is understated: override it below.")
     else:
         st.warning("No SEC operating income available; the starting EBIT margin is a placeholder.")
 
@@ -1143,76 +1341,141 @@ with tabs[4], guarded("DCF valuation"):
     if implied_other != implied_other_clipped and not override:
         st.warning("The implied other-products margin was clipped to [-10%, 60%]. Adjust the Keytruda margin or override it.")
     st.caption("By default the other-products margin is solved so the starting blended margin equals the SEC-based margin above. "
-               "As Keytruda shrinks, the blended margin moves toward the other-products margin.")
+               "It applies to the existing portfolio and the generic pipeline. Named launch assets use their own margins and "
+               "development costs from the Patent cliff tab. As Keytruda shrinks, the blended margin moves toward the other-products margin.")
 
     st.markdown("#### Capital structure and discount rate")
     c1, c2, c3, c4 = st.columns(4)
     beta_default = beta_display if pd.notna(beta_display) and 0 <= beta_display <= 4 else 0.80
     beta_used = c1.number_input("Levered beta", min_value=0.0, max_value=4.0,
                                 value=float(round(beta_default, 2)), step=0.05)
-    # These three come from the sidebar (re-creating the same widgets here caused duplicate-ID errors).
+    # These come from the sidebar (re-creating the same widgets here caused duplicate-ID errors).
     rf = float(risk_free_manual)
     erp = float(equity_risk_premium)
     debt_cost = float(cost_of_debt)
-    c2.metric("Risk-free rate", f"{rf:.1f}%")
-    c3.metric("Equity risk premium", f"{erp:.1f}%")
+    cost_equity_pct = rf + beta_used * erp
+    c2.metric("Risk-free rate / ERP", f"{rf:.1f}% / {erp:.1f}%")
+    c3.metric("Cost of equity (CAPM)", f"{cost_equity_pct:.2f}%")
     c4.metric("Pre-tax cost of debt", f"{debt_cost:.1f}%")
-    st.caption("Risk-free rate, equity risk premium and cost of debt are set in the sidebar.")
+    st.caption("Risk-free rate, equity risk premium, cost of debt and tax rate are set in the sidebar.")
 
     default_equity = float(market_cap / 1e9) if pd.notna(market_cap) and market_cap > 0 else 300.0
     td = snap.get("total_debt", np.nan)
     tc = snap.get("total_cash", np.nan)
+    sh = snap.get("shares", np.nan)
     default_debt = float(td / 1e9) if pd.notna(td) and td > 0 else 30.0
     default_cash = float(tc / 1e9) if pd.notna(tc) and tc > 0 else 10.0
-    c1, c2, c3 = st.columns(3)
+    default_shares = float(sh / 1e9) if pd.notna(sh) and sh > 0 else 2.5
+    c1, c2, c3, c4 = st.columns(4)
     equity_value = c1.number_input("Market value of equity ($bn)", min_value=1.0, value=max(1.0, default_equity), step=5.0)
     debt_value = c2.number_input("Total debt ($bn)", min_value=0.0, value=default_debt, step=1.0)
     cash_value = c3.number_input("Cash & equivalents ($bn)", min_value=0.0, value=default_cash, step=1.0)
-    if pd.isna(market_cap) or pd.isna(td) or pd.isna(tc):
-        st.warning("Some market inputs (market cap, debt or cash) could not be fetched; placeholder defaults are used. Please verify them.")
+    shares_bn = c4.number_input("Shares outstanding (bn)", min_value=0.01, value=default_shares, step=0.05,
+                                help="Basic shares from Yahoo when available. Use diluted shares if you have them.")
+    extra_claims = st.number_input(
+        "Acquisition cash still to be paid / not yet in the balance sheet ($bn)", min_value=0.0, value=0.0, step=0.5,
+        help="If the named launch assets are included in the forecast but their purchase price is not yet reflected in the debt and "
+             "cash above, enter it here so it is deducted in the equity bridge. Leave at 0 if the balance sheet already reflects it.")
+    if pd.isna(market_cap) or pd.isna(td) or pd.isna(tc) or pd.isna(sh):
+        st.warning("Some market inputs (market cap, debt, cash or shares) could not be fetched; placeholder defaults are used. Please verify them.")
 
     tax = tax_rate / 100
-    cost_equity_pct = rf + beta_used * erp
     total_cap = equity_value + debt_value
     wacc = ((equity_value / total_cap) * (cost_equity_pct / 100) +
             (debt_value / total_cap) * (debt_cost / 100) * (1 - tax)) if total_cap else np.nan
     g = terminal_growth / 100
-    shares = snap.get("shares", np.nan)
     kt_m, other_m = kt_margin_pct / 100, other_margin_pct / 100
 
     def dcf_for(path, w=None, tg=None):
+        """Run the full DCF for a revenue path. Terminal cash flow depends on g, so it is rebuilt for each call."""
+        w_ = wacc if w is None else w
+        g_ = g if tg is None else tg
         fc = run_dcf(path, starting_revenue, kt_m, other_m, tax, da_pct / 100, capex_pct / 100, nwc_pct / 100)
-        return fc, discount_fcff(fc["FCFF"].values, wacc if w is None else w, g if tg is None else tg,
-                                 debt_value, cash_value, shares)
+        timing = cash_flow_timing(fc["Year"], as_of, mid_year)
+        tv_cf = terminal_fcff(fc.iloc[-1], g_, tax, da_pct / 100, capex_pct / 100, nwc_pct / 100, normalize_tv)
+        tv_time = max(0.0, float(timing["Years to year-end"].iloc[-1]) - (0.5 if mid_year else 0.0))
+        res = discount_fcff(fc["FCFF"].values, w_, g_, debt_value, cash_value, shares_bn, timing, tv_cf, tv_time, extra_claims)
+        res["tv_cash_flow"] = tv_cf
+        if pd.notna(res["tv"]):
+            ebitda_last = float(fc["EBIT"].iloc[-1] + fc["D&A"].iloc[-1])
+            res["tv_ebitda"] = res["tv"] / ebitda_last if ebitda_last > 0 else np.nan
+        fc = pd.concat([fc, timing.drop(columns="Year")], axis=1)
+        fc["Discount factor"] = (1 + w_) ** -fc["Discount period"]
+        fc["PV of FCFF"] = fc["FCFF"] * fc["Share of year included"] * fc["Discount factor"]
+        return fc, res
 
+    horizon_end = pd.Timestamp(base_year + forecast_years, 12, 31)
     if not np.isfinite(wacc) or wacc <= g:
         st.error("WACC must be a valid number greater than the terminal growth rate for the Gordon Growth terminal value.")
+    elif horizon_end <= pd.Timestamp(as_of):
+        st.error("The forecast horizon ends before the valuation date. Increase the forecast horizon or move the valuation date.")
     else:
-        path_sel = build_path(starting_revenue, keytruda_revenue, forecast_years, base_year, ASSUME, dcf_scenario, scn_params)
+        path_sel = make_path(starting_revenue, keytruda_revenue, dcf_scenario)
         forecast, res = dcf_for(path_sel)
 
         a, b, c, d = st.columns(4)
         a.metric("WACC", f"{wacc * 100:.2f}%")
         b.metric("Enterprise value", fmt_bn(res["ev"]))
         c.metric("Equity value", fmt_bn(res["eq"]))
-        d.metric("Implied value / share", f"${res['per_share']:,.2f}" if pd.notna(res["per_share"]) else "Shares unavailable")
-        forecast["Discount factor"] = [1 / (1 + wacc) ** i for i in range(1, len(forecast) + 1)]
-        forecast["PV of FCFF"] = forecast["FCFF"] * forecast["Discount factor"]
-        money_cols = ["Revenue", "Keytruda revenue", "EBIT", "NOPAT", "D&A", "CapEx", "Change in NWC", "FCFF", "PV of FCFF"]
-        fmt_map = {col: "${:,.2f}B" for col in money_cols}
-        fmt_map["EBIT margin"] = "{:.1%}"
-        fmt_map["Discount factor"] = "{:.4f}"
-        st.dataframe(forecast.style.format(fmt_map, na_rep="—"), hide_index=True)
+        d.metric("Implied value / share", f"${res['per_share']:,.2f}" if pd.notna(res["per_share"]) else "Unavailable")
+        e1, e2, e3 = st.columns(3)
+        e1.metric("Terminal value share of EV", f"{res['tv_pct'] * 100:.0f}%" if pd.notna(res["tv_pct"]) else "—")
+        e2.metric("Implied terminal EV / EBITDA", f"{res['tv_ebitda']:.1f}x" if pd.notna(res["tv_ebitda"]) else "—")
+        if pd.notna(current_price) and pd.notna(res["per_share"]) and current_price > 0:
+            e3.metric("Implied value vs current price", f"{(res['per_share'] / current_price - 1) * 100:+.0f}%")
+
+        show_cols = ["Year", "Revenue", "Keytruda revenue", "Named-asset EBIT", "EBIT", "EBIT margin", "NOPAT", "D&A", "CapEx",
+                     "Change in NWC", "FCFF", "Share of year included", "Discount period", "Discount factor", "PV of FCFF"]
+        fmt_map = {col: "${:,.2f}B" for col in ["Revenue", "Keytruda revenue", "Named-asset EBIT", "EBIT", "NOPAT", "D&A",
+                                                 "CapEx", "Change in NWC", "FCFF", "PV of FCFF"]}
+        fmt_map.update({"EBIT margin": "{:.1%}", "Share of year included": "{:.2f}", "Discount period": "{:.2f}",
+                        "Discount factor": "{:.4f}"})
+        st.dataframe(forecast[show_cols].style.format(fmt_map, na_rep="—"), hide_index=True)
         st.plotly_chart(px.bar(forecast, x="Year", y="FCFF", title="Forecast free cash flow to firm"), key="dcf_fcff")
-        st.markdown(esc(f"Terminal value: **{fmt_bn(res['tv'])}** · Present value of terminal value: **{fmt_bn(res['pv_tv'])}**"))
-        st.caption("Year 1 is discounted one full period from the base fiscal year. The terminal value grows the final-year FCFF "
-                   "at the terminal growth rate, so check that the final forecast year is not still in steep Keytruda decline.")
+        st.markdown(esc(f"Terminal cash flow (first year after forecast): **{fmt_bn(res['tv_cash_flow'])}** · "
+                        f"Terminal value: **{fmt_bn(res['tv'])}** · Present value of terminal value: **{fmt_bn(res['pv_tv'])}**"))
+        st.caption("Cash flows are discounted to the valuation date; only the part of each fiscal year after that date is counted "
+                   "(fiscal years end December 31). With a normalized terminal year, the terminal cash flow is rebuilt at the terminal growth "
+                   "rate rather than grown from the last forecast year.")
+
+        final_growth = (forecast["Revenue"].iloc[-1] / forecast["Revenue"].iloc[-2] - 1) if len(forecast) > 1 else np.nan
+        if pd.notna(final_growth) and final_growth < g:
+            st.warning(f"Final-year revenue growth ({final_growth * 100:.1f}%) is below the terminal growth rate. The terminal value assumes "
+                       "a steady state, but revenue is still declining; lengthen the horizon or revisit the erosion assumptions.")
+        if pd.notna(res["tv_pct"]) and res["tv_pct"] > 0.75:
+            st.warning(f"The terminal value is {res['tv_pct'] * 100:.0f}% of enterprise value, so the result depends mostly on the "
+                       "terminal assumptions.")
+
+        # ---- Calculation audit ----
+        blended_check = ((kt_start * kt_m + other_start * other_m) / starting_revenue) if starting_revenue else np.nan
+        recompute_fcff = forecast["NOPAT"] + forecast["D&A"] - forecast["CapEx"] - forecast["Change in NWC"]
+        component_sum = path_sel[["Keytruda", "Existing non-Keytruda", "Generic pipeline", "Named launch assets"]].sum(axis=1)
+        checks = [
+            ("WACC exceeds terminal growth", wacc > g),
+            ("FCFF = NOPAT + D&A - CapEx - change in NWC in every year", bool(np.allclose(forecast["FCFF"], recompute_fcff))),
+            ("Revenue components sum to total revenue", bool(np.allclose(component_sum, path_sel["Total revenue"]))),
+            ("Pipeline column = generic pipeline + named launch assets",
+             bool(np.allclose(path_sel["Pipeline / new launches"], path_sel["Generic pipeline"] + path_sel["Named launch assets"]))),
+            ("EV = PV of FCFF + PV of terminal value", bool(np.isclose(res["ev"], res["pv_fcff"] + res["pv_tv"]))),
+            ("Equity value = EV - debt + cash - acquisition cash still to pay",
+             bool(np.isclose(res["eq"], res["ev"] - debt_value + cash_value - extra_claims))),
+            ("All discount factors are between 0 and 1 for included years",
+             bool(((forecast.loc[forecast["Share of year included"] > 0, "Discount factor"] <= 1.0 + 1e-9)).all())),
+            ("Starting blended margin reproduces the SEC-based margin (other-products margin not clipped or overridden)",
+             bool(pd.notna(blended_check) and abs(blended_check * 100 - starting_ebit_margin) < 0.05)),
+            ("Terminal value is below 75% of enterprise value", bool(pd.notna(res["tv_pct"]) and res["tv_pct"] < 0.75)),
+            ("Final-year revenue growth is at least the terminal growth rate", bool(pd.notna(final_growth) and final_growth >= g)),
+            ("Terminal CapEx is at least D&A", bool(max(capex_pct, da_pct) >= da_pct if normalize_tv else capex_pct >= da_pct)),
+        ]
+        with st.expander("Calculation audit (internal consistency checks)"):
+            st.markdown("\n".join(f"- {'✅' if ok else '⚠️'} {label}" for label, ok in checks))
+            st.caption("A warning is not necessarily an error: it flags an assumption or input worth reviewing.")
 
         # ---- Scenario comparison ----
         st.markdown("#### Scenario comparison (same WACC and terminal growth)")
         comp_rows = []
         for name in ("Bull", "Base", "Bear"):
-            fc_s, r_s = dcf_for(build_path(starting_revenue, keytruda_revenue, forecast_years, base_year, ASSUME, name, scn_params))
+            fc_s, r_s = dcf_for(make_path(starting_revenue, keytruda_revenue, name))
             comp_rows.append({"Scenario": name, "Final-year revenue ($bn)": fc_s["Revenue"].iloc[-1],
                               "Final-year EBIT margin": fc_s["EBIT margin"].iloc[-1],
                               "Enterprise value ($bn)": r_s["ev"], "Equity value ($bn)": r_s["eq"],
@@ -1241,8 +1504,8 @@ with tabs[4], guarded("DCF valuation"):
         for er in er_grid:
             line = []
             for ng in ng_grid:
-                p2 = build_path(starting_revenue, keytruda_revenue, forecast_years, base_year,
-                                {**ASSUME, "erosion": er, "non_key_growth": ng}, dcf_scenario, scn_params)
+                p2 = make_path(starting_revenue, keytruda_revenue, dcf_scenario,
+                               {**ASSUME, "erosion": er, "non_key_growth": ng})
                 line.append(dcf_for(p2)[1][metric_key])
             rows2.append(line)
         s2 = pd.DataFrame(rows2, index=[f"{e * 100:.0f}%" for e in er_grid],
@@ -1335,18 +1598,27 @@ with tabs[6], guarded("Methodology"):
 - Dividend yield: `trailing-12-month dividends / latest price`
 - CAPM cost of equity: `Risk-free rate + beta × equity risk premium`
 - WACC: `E/(D+E) × cost of equity + D/(D+E) × cost of debt × (1-tax rate)`
-- EBIT (DCF): `Keytruda revenue × Keytruda margin + other revenue × other-products margin`
+- EBIT (DCF): `Keytruda revenue × Keytruda margin + (existing + generic pipeline revenue) × other-products margin + named-asset EBIT`
 - FCFF: `EBIT × (1-tax) + D&A - CapEx - change in NWC`
 - Change in NWC: `NWC percentage × (revenue this year - revenue last year)`
-- Terminal value: `FCFF(n+1) / (WACC - terminal growth)`
-- Equity value: `Enterprise value - debt + cash`
+- Discounting: each fiscal year (ending December 31) is discounted to the valuation date; only the part of a year after that date is counted; with mid-year discounting the cash flow is placed half-way through the counted part
+- Terminal value: `terminal cash flow / (WACC - terminal growth)`, discounted from the end of the last forecast year (half a year earlier with mid-year discounting)
+- Normalized terminal cash flow: revenue × (1 + g) at the final-year blended margin, after tax, plus D&A, minus CapEx (at least equal to D&A), minus NWC percentage × (revenue × g)
+- Equity value: `Enterprise value - debt + cash - acquisition cash still to be paid`
 - EBIT proxy (when operating income is not reported): `Pre-tax income + interest expense` (missing interest is treated as zero in this proxy only)
 
 **Scenario model**
-- Revenue is split into Keytruda, the existing non-Keytruda portfolio, and new launches / pipeline.
+- Revenue is split into Keytruda, the existing non-Keytruda portfolio, a generic pipeline curve and named launch assets. The sidebar selects which replacement-revenue sources are used; using both can double count.
 - Bull: slower biosimilar penetration and stronger replacement-product growth. Base: moderate erosion and continued growth elsewhere. Bear: faster biosimilar penetration and weaker replacement growth. These are narratives, not predictions; the multipliers are editable and not evidence-based estimates.
 - The Keytruda input and the SEC total revenue must refer to the same fiscal year; the app warns when they differ.
-- The DCF includes a WACC vs terminal-growth table, an erosion vs growth table, and a Bull/Base/Bear comparison.
+- The DCF includes a WACC vs terminal-growth table, an erosion vs growth table, a Bull/Base/Bear comparison and a calculation audit.
+
+**Risk-adjusted launch model (named assets)**
+- Unrisked revenue = peak sales × peak multiplier × S-curve ramp (smoothstep) from the launch year; the peak is reached in the final year of the "years to peak" window.
+- Risk-adjusted revenue = probability of success × scenario multiplier (capped at 100%) × unrisked revenue.
+- Risk-adjusted EBIT = risk-adjusted revenue × EBIT margin − development cost. Development cost is spent each year before launch whether or not the drug succeeds, so it is not probability-weighted. The Bear scenario delays launch, which extends the development spend.
+- All product inputs are illustrative placeholders until replaced with sourced estimates (record the source in the table).
+- If the purchase price of the acquired assets is not yet reflected in the debt and cash inputs, enter it in the DCF tab so it is deducted from equity value.
 
 **Revenue forecast models**
 - Target: next quarter's revenue. Quarterly figures come from SEC filings; Q4 is the full-year figure minus the nine-month year-to-date figure.
@@ -1363,7 +1635,8 @@ with tabs[6], guarded("Methodology"):
 **Important limitations**
 - Patent expiration and biosimilar launch dates are legal and commercial uncertainties; verify the specific patents, geographies, and litigation status from primary sources.
 - The patent-cliff model is a simplified revenue bridge, not a pharmaceutical product-level forecast.
-- The DCF is a teaching model. It should be improved with explicit product/segment forecasts, margin drivers, tax assumptions, and a consistent balance-sheet bridge.
+- The DCF is a teaching model. It should be improved with explicit product/segment forecasts, margin drivers, tax assumptions, and a consistent balance-sheet bridge (pensions, minority interests, diluted shares).
+- GAAP operating income can include one-off acquired-R&D charges, which depress the starting margin.
 - The forecast comparison uses a small sample and a short test window; treat it as exploratory, not predictive evidence. A simpler seasonal model may be more reliable than the neural network.
 - Yahoo Finance data are not guaranteed to be complete or stable. SEC XBRL tags may require manual reconciliation to reported statements.
 - Historical stock returns are not forecasts of future returns.
