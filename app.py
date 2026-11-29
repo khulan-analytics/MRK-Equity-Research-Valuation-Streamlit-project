@@ -340,23 +340,58 @@ def yahoo_snapshot(symbol):
         return {}, f"{symbol}: {e}"
 
 
+def _strip_tz(s):
+    """Return a copy of a price series with a timezone-naive, normalized date index."""
+    idx = pd.DatetimeIndex(s.index)
+    if idx.tz is not None:
+        idx = idx.tz_localize(None)
+    return pd.Series(s.values, index=idx.normalize())
+
+
 def annualize_beta(stock, benchmark="^GSPC"):
-    """5-year regression beta of daily returns vs the S&P 500."""
+    """5-year regression beta of DAILY returns vs the S&P 500."""
     try:
-        a = yahoo_history(stock, "5y")["Close"].pct_change().dropna()
-        b = yahoo_history(benchmark, "5y")["Close"].pct_change().dropna()
+        a = _strip_tz(yahoo_history(stock, "5y")["Close"]).pct_change().dropna()
+        b = _strip_tz(yahoo_history(benchmark, "5y")["Close"]).pct_change().dropna()
     except Exception:
         return np.nan
-    for s in (a, b):
-        idx = pd.DatetimeIndex(s.index)
-        if idx.tz is not None:
-            idx = idx.tz_localize(None)
-        s.index = idx.normalize()
     joined = pd.concat([a.rename("stock"), b.rename("market")], axis=1).dropna()
     if len(joined) < 30:
         return np.nan
     var = joined["market"].var()
     return float(joined["stock"].cov(joined["market"]) / var) if var else np.nan
+
+
+def monthly_beta(stock, benchmark="^GSPC"):
+    """5-year regression beta of MONTHLY returns vs the S&P 500 (comparable to Yahoo's quoted beta)."""
+    try:
+        a = _strip_tz(yahoo_history(stock, "5y")["Close"])
+        b = _strip_tz(yahoo_history(benchmark, "5y")["Close"])
+    except Exception:
+        return np.nan
+    monthly = []
+    for s in (a, b):
+        try:
+            m = s.resample("ME").last()
+        except ValueError:  # pandas < 2.2 uses "M"
+            m = s.resample("M").last()
+        monthly.append(m.pct_change())
+    joined = pd.concat(monthly, axis=1, keys=["stock", "market"]).dropna()
+    if len(joined) < 24:
+        return np.nan
+    var = joined["market"].var()
+    return float(joined["stock"].cov(joined["market"]) / var) if var else np.nan
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def peer_betas(symbols):
+    """Daily-return 5y betas for a tuple of peer tickers."""
+    return {s: annualize_beta(s) for s in symbols}
+
+
+def blume(b):
+    """Blume-adjusted beta: pulls a raw beta toward the market average of 1.0."""
+    return 0.67 * b + 0.33 if pd.notna(b) else np.nan
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -1454,9 +1489,31 @@ with tabs[4], guarded("DCF valuation"):
 
     st.markdown("#### Capital structure and discount rate")
     c1, c2, c3, c4 = st.columns(4)
-    beta_default = beta_display if pd.notna(beta_display) and 0 <= beta_display <= 4 else 0.80
+
+    # ---- Beta: raw regression betas are noisy and method-dependent, so the method is selectable ----
+    peer_b = peer_betas(tuple(PEERS))
+    peer_vals = [v for v in peer_b.values() if pd.notna(v)]
+    beta_options = {
+        "Yahoo raw": beta_display,
+        "Daily regression (5y)": beta_regression,
+        "Monthly regression (5y)": monthly_beta(TICKER),
+        "Blume-adjusted (Yahoo)": blume(beta_display),
+        "Peer average (PFE, ABBV, BMY)": float(np.mean(peer_vals)) if peer_vals else np.nan,
+        "Manual": np.nan,
+    }
+    beta_method = c1.selectbox("Beta method", list(beta_options), index=3,
+                               help="Raw betas for MRK are very low and statistically noisy. The default is Blume-adjusted "
+                                    "(0.67 x raw + 0.33). See the beta sensitivity table and the Methodology tab.")
+    picked = beta_options[beta_method]
+    beta_default = picked if pd.notna(picked) and 0 <= picked <= 4 else 0.80
     beta_used = c1.number_input("Levered beta", min_value=0.0, max_value=4.0,
-                                value=float(round(beta_default, 2)), step=0.05)
+                                value=float(round(beta_default, 2)), step=0.05,
+                                key=f"beta_used_{beta_method}")
+    with c1.expander("All beta estimates"):
+        beta_table = pd.DataFrame({"Method": list(beta_options.keys()),
+                                   "Beta": [v if pd.notna(v) else np.nan for v in beta_options.values()]})
+        st.dataframe(beta_table.style.format({"Beta": "{:.2f}"}, na_rep="—"), hide_index=True)
+
     # These come from the sidebar (re-creating the same widgets here caused duplicate-ID errors).
     rf = float(risk_free_manual)
     erp = float(equity_risk_premium)
@@ -1714,6 +1771,22 @@ with tabs[4], guarded("DCF valuation"):
         st.dataframe(s3.style.format("{:,.2f}", na_rep="—"))
         st.caption("The flat tax rate is a judgment call. Merck's effective rate moves with geographic mix and non-deductible "
                    "acquired-R&D charges, so test a range.")
+
+        # ---- Sensitivity 4: beta ----
+        st.markdown(f"#### Sensitivity: beta ({unit_label}; WACC is recomputed with each beta)")
+
+        def wacc_beta(b_):
+            ke_ = (rf + b_ * erp) / 100
+            return ((equity_value / total_cap) * ke_ +
+                    (debt_value / total_cap) * (debt_cost / 100) * (1 - tax)) if total_cap else np.nan
+
+        beta_grid = sorted({0.12, 0.30, 0.50, 0.70, 0.90, round(float(beta_used), 2)})
+        s4 = pd.DataFrame(
+            [[dcf_for(path_sel, wacc_beta(b_))[1][metric_key] for b_ in beta_grid]],
+            index=["Value"], columns=[f"beta {b_:.2f}" for b_ in beta_grid])
+        st.dataframe(s4.style.format("{:,.2f}", na_rep="—"))
+        st.caption("Raw beta for MRK is very low and statistically noisy. If value changes a lot across this row, the conclusion "
+                   "depends on the beta choice. A beta this low would put the cost of equity barely above the risk-free rate.")
     st.caption("This simplified model is sensitive to assumptions. Verify market capitalization, debt, cash, shares outstanding, beta, and all accounting inputs as of a consistent valuation date.")
 
 # ----------------------------- Monte Carlo (patent-cliff side) -----------------------------
@@ -2030,6 +2103,7 @@ with tabs[6], guarded("Methodology"):
 - Daily return: `P(t) / P(t-1) - 1`
 - Dividend yield: `trailing-12-month dividends / latest price`
 - CAPM cost of equity: `Risk-free rate + beta × equity risk premium`
+- Beta: raw regression betas depend on return frequency (monthly vs daily), window, benchmark and price series, so providers disagree (for example, about 0.12 from Yahoo's quoted figure vs about 0.2 from a daily regression). Merck's raw beta is very low and its standard error is wide because its correlation with the market is weak. A raw beta this low would give a cost of equity barely above the risk-free rate, which understates the risk of a company facing the Keytruda patent cliff. Beta also captures only market-related risk, not company-specific risk. The model therefore defaults to a Blume-adjusted beta (`0.67 × raw + 0.33`), which pulls estimates toward the market average of 1.0, and lets the user choose the raw Yahoo, daily, monthly, peer-average or manual value. The beta sensitivity table in the DCF tab shows how much the valuation depends on this choice.
 - WACC: `E/(D+E) × cost of equity + D/(D+E) × cost of debt × (1-tax rate)`
 - EBIT (DCF): `Keytruda revenue × Keytruda margin + (existing + generic pipeline revenue) × other-products margin + named-asset EBIT`
 - FCFF: `EBIT × (1-tax) + D&A - CapEx - change in NWC`
@@ -2045,7 +2119,7 @@ with tabs[6], guarded("Methodology"):
 - Revenue is split into Keytruda, the existing non-Keytruda portfolio, a generic pipeline curve and named launch assets. The sidebar selects which replacement-revenue sources are used; using both can double count.
 - Bull: slower biosimilar penetration and stronger replacement-product growth. Base: moderate erosion and continued growth elsewhere. Bear: faster biosimilar penetration and weaker replacement growth. These are narratives, not predictions; the multipliers are editable and not evidence-based estimates.
 - The Keytruda input and the SEC total revenue must refer to the same fiscal year; the app warns when they differ.
-- The DCF includes a WACC vs terminal-growth table, an erosion vs growth table, a tax-rate table, a Bull/Base/Bear comparison and a calculation audit.
+- The DCF includes a WACC vs terminal-growth table, an erosion vs growth table, a tax-rate table, a beta table, a Bull/Base/Bear comparison and a calculation audit.
 
 **No-cliff counterfactual and value bridge**
 - Counterfactual: from the first erosion year Keytruda keeps growing at a stated mature rate (sidebar; set it equal to the pre-cliff rate if you prefer). Zero erosion is not a counterfactual because it makes Keytruda flat, not growing. Other-growth, pipeline and launch assumptions are held identical to the compared case, so only Keytruda changes and the scenario multipliers are not mixed into the "cliff effect".
@@ -2085,6 +2159,7 @@ with tabs[6], guarded("Methodology"):
 - The patent-cliff model is a simplified revenue bridge, not a pharmaceutical product-level forecast.
 - The DCF is a teaching model. It should be improved with explicit product/segment forecasts, margin drivers, tax assumptions, and a complete balance-sheet bridge. Pension, lease and minority-interest inputs default to zero and must be filled from the 10-K; diluted shares are also not used by default.
 - The tax rate is a flat judgment call; see the tax-rate sensitivity table.
+- The beta is a judgment call as well; see the beta sensitivity table. Peer betas are raw daily regressions and are not relevered to Merck's capital structure.
 - GAAP operating income can include one-off acquired-R&D charges, which depress the starting margin.
 - The forecast comparison uses a small sample and a short test window; treat it as exploratory, not predictive evidence. A simpler seasonal model may be more reliable than the neural network.
 - Yahoo Finance data are not guaranteed to be complete or stable. SEC XBRL tags may require manual reconciliation to reported statements.
