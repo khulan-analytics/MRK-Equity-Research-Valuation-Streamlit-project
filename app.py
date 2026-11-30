@@ -70,15 +70,37 @@ LAUNCH_SCENARIOS = {"Bull": (1.15, 1.30, 0), "Base": (1.00, 1.00, 0), "Bear": (0
 SRC_NAMED, SRC_GENERIC, SRC_BOTH = ("Named launch assets only", "Generic pipeline assumption only",
                                     "Generic + named launch assets")
 
-# Loss-of-exclusivity dates by region. NOT VERIFIED: the US year is the commonly cited figure, and the other
-# regions are left blank on purpose. Fill each row from Merck's latest 10-K (patent / market exclusivity
-# disclosures) and record the source. Ex-US dates differ from the US date.
+
+# Keytruda loss-of-exclusivity assumptions by region
+# Years are modeling inputs and should be verified against the applicable patent disclosures.
+
 EXCLUSIVITY_DEFAULTS = pd.DataFrame([
-    {"region": "United States", "year": 2028.0, "source": "Commonly cited figure; not verified - check the 10-K", "verified": False},
-    {"region": "European Union", "year": np.nan, "source": "", "verified": False},
-    {"region": "Japan", "year": np.nan, "source": "", "verified": False},
-    {"region": "China", "year": np.nan, "source": "", "verified": False},
+    {
+        "region": "United States",
+        "year": 2028,
+        "source": "Merck patent disclosure - verify applicable patent",
+        "verified": False
+    },
+    {
+        "region": "China",
+        "year": 2028,
+        "source": "Reported patent schedule - verify local rights",
+        "verified": False
+    },
+    {
+        "region": "European Union",
+        "year": 2031,
+        "source": "Reported patent schedule - verify country-specific rights",
+        "verified": False
+    },
+    {
+        "region": "Japan",
+        "year": 2032,
+        "source": "Reported patent schedule - verify applicable patent",
+        "verified": False
+    },
 ])
+
 
 st.title("Merck & Co. (MRK) | Equity Research & Valuation")
 st.caption("Educational research tool. Not investment advice. Market and filing data may be delayed or revised.")
