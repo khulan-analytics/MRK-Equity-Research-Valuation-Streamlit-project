@@ -56,15 +56,35 @@ SCENARIO_NARRATIVES = {
 # (erosion multiplier, change in non-Keytruda growth in percentage points, pipeline multiplier)
 SCENARIO_DEFAULTS = {"Bull": (0.6, 1.0, 1.5), "Base": (1.0, 0.0, 1.0), "Bear": (1.5, -2.0, 0.5)}
 
-# Named launch assets. ILLUSTRATIVE placeholders: replace every number with a sourced estimate and record the source.
-# Money in $bn. pos = probability of technical and regulatory success; margin = EBIT margin once launched;
-# dev_cost = annual development spend before launch.
+# Named launch assets. Money in $bn.
+# pos     = probability of technical and regulatory success.
+# basis   = "unrisked" (peak / schedule is before PoS) or "risk-adjusted" (already multiplied by PoS).
+#           For a risk-adjusted figure, pos must be the PoS embedded in that figure: the model grosses the revenue up by
+#           1/pos and then multiplies by pos again, so the deterministic result equals the source number (no double counting).
+# margin  = EBIT margin once launched.   dev_cost = annual development spend before launch.
+# margin and dev_cost are MODEL ASSUMPTIONS, not sourced facts. Verify every other number against the cited filing page.
 LAUNCH_DEFAULT_PRODUCTS = pd.DataFrame([
     {"name": "CD388 (Cidara, flu prevention)", "launch_year": 2029, "peak": 3.0, "years_to_peak": 6,
-     "pos": 0.60, "margin": 0.50, "dev_cost": 0.40, "source": "Illustrative placeholder - replace"},
-    {"name": "TERN-701 (Terns, CML)", "launch_year": 2030, "peak": 4.0, "years_to_peak": 6,
-     "pos": 0.45, "margin": 0.55, "dev_cost": 0.50, "source": "Illustrative placeholder - replace"},
+     "pos": 0.80, "basis": "unrisked", "margin": 0.50, "dev_cost": 0.40,
+     "source": "PoS 80%: Cidara Schedule 14D-9 (confirm pp. 33-36). Revenue: enter the disclosed schedule below; "
+               "peak and launch year here are placeholders. Margin and dev cost: model assumptions."},
+    {"name": "TERN-701 (Terns, CML)", "launch_year": 2030, "peak": 6.7, "years_to_peak": 6,
+     "pos": 0.70, "basis": "risk-adjusted", "margin": 0.55, "dev_cost": 0.50,
+     "source": "Peak $6.7bn risk-adjusted: Terns Schedule 14D-9 management projections (confirm ~p. 34). PoS 70% is a "
+               "gross-up placeholder (BMO figure); replace with the PoS in the filing if disclosed. "
+               "Margin and dev cost: model assumptions."},
 ])
+# Alternative TERN-701 row (BMO analyst estimate, not company guidance):
+# {"name": "TERN-701 (Terns, CML)", "launch_year": 2030, "peak": 3.7, "years_to_peak": 6, "pos": 0.70,
+#  "basis": "unrisked", "margin": 0.55, "dev_cost": 0.50, "source": "BMO Capital analyst estimate"}
+
+# Optional disclosed annual revenue by product ($bn, same basis as the product row). Product name must match exactly.
+# If a product has rows here, they replace the S-curve ramp for that product.
+LAUNCH_SCHEDULE_DEFAULT = pd.DataFrame({
+    "product": pd.Series(dtype="object"), "year": pd.Series(dtype="int64"),
+    "revenue": pd.Series(dtype="float64"), "source": pd.Series(dtype="object"),
+})
+
 # Scenario levers: probability multiplier, peak-sales multiplier, launch delay in years
 LAUNCH_SCENARIOS = {"Bull": (1.15, 1.30, 0), "Base": (1.00, 1.00, 0), "Bear": (0.70, 0.60, 1)}
 SRC_NAMED, SRC_GENERIC, SRC_BOTH = ("Named launch assets only", "Generic pipeline assumption only",
@@ -889,28 +909,66 @@ def ramp(years_since_launch, years_to_peak):
     return 3 * x ** 2 - 2 * x ** 3
 
 
-def products_from_df(df):
-    """Clean the editable products table into a list of dicts; rows with missing or invalid values are skipped."""
+def products_from_df(df, sched=None):
+    """
+    Clean the editable products table (and the optional disclosed-revenue schedule) into a list of dicts.
+    Rows with missing or invalid values are skipped. If a product's basis is "risk-adjusted", its peak and schedule are
+    divided by its PoS so the model holds UNRISKED revenue; the later multiplication by PoS then reproduces the source figure.
+    """
     products = []
     if df is None:
         return products
+    schedules = {}
+    if sched is not None and len(sched):
+        for _, r in sched.iterrows():
+            nm = str(r.get("product") or "").strip()
+            try:
+                yr, rv = int(r["year"]), float(r["revenue"])
+            except (TypeError, ValueError):
+                continue
+            if nm and nm.lower() != "nan" and np.isfinite(rv) and rv >= 0:
+                schedules.setdefault(nm, {})[yr] = rv
     for _, r in df.iterrows():
         name = str(r.get("name") or "").strip()
         if not name or name.lower() == "nan":
             continue
         try:
+            pos = min(1.0, max(0.0, float(r["pos"])))
+            basis = str(r.get("basis") or "unrisked").strip().lower()
+            gross = 1.0 / max(pos, 0.01) if basis.startswith("risk") else 1.0
+            sched_p = {y: v * gross for y, v in schedules.get(name, {}).items()}
             products.append({
                 "name": name,
-                "launch_year": int(r["launch_year"]),
-                "peak": max(0.0, float(r["peak"])),
+                "launch_year": min(sched_p) if sched_p else int(r["launch_year"]),
+                "peak": max(sched_p.values()) if sched_p else max(0.0, float(r["peak"])) * gross,
                 "years_to_peak": max(1, int(r["years_to_peak"])),
-                "pos": min(1.0, max(0.0, float(r["pos"]))),
+                "pos": pos,
                 "margin": min(1.0, float(r["margin"])),
                 "dev_cost": max(0.0, float(r["dev_cost"])),
+                "schedule": sched_p,
             })
         except (TypeError, ValueError):
             continue
     return products
+
+
+def unrisked_sales(p, yr, delay, peak_mult):
+    """
+    Unrisked sales ($bn) of one product in one year. Uses the disclosed schedule if the product has one (linear between
+    the years entered, held flat after the last year, shifted by any launch delay); otherwise the S-curve ramp.
+    """
+    if p.get("schedule"):
+        ys = sorted(p["schedule"])
+        y = yr - int(delay)
+        if y < ys[0]:
+            return 0.0
+        if y >= ys[-1]:
+            return p["schedule"][ys[-1]] * peak_mult
+        lo = max(k for k in ys if k <= y)
+        hi = min(k for k in ys if k > y)
+        v = p["schedule"][lo] + (p["schedule"][hi] - p["schedule"][lo]) * (y - lo) / (hi - lo)
+        return v * peak_mult
+    return p["peak"] * peak_mult * ramp(yr - (p["launch_year"] + int(delay)), p["years_to_peak"])
 
 
 LAUNCH_COLUMNS = ["Scenario", "Year", "Product", "Unrisked revenue", "Risk-adjusted revenue",
@@ -931,7 +989,7 @@ def build_launch_revenue(products, years, base_year, scenario="Base", scenarios=
         launch = p["launch_year"] + int(delay)
         for i in range(1, years + 1):
             yr = base_year + i
-            unrisked = p["peak"] * peak_m * ramp(yr - launch, p["years_to_peak"])
+            unrisked = unrisked_sales(p, yr, delay, peak_m)
             risked = pos * unrisked
             dev = p["dev_cost"] if yr < launch else 0.0
             rows.append({"Scenario": scenario, "Year": yr, "Product": p["name"],
@@ -953,7 +1011,7 @@ def realized_launch(products, years, base_year, success, peak_mult, delay):
         launch = p["launch_year"] + int(delay[k])
         for i in range(1, years + 1):
             yr = base_year + i
-            unrisked = p["peak"] * float(peak_mult[k]) * ramp(yr - launch, p["years_to_peak"])
+            unrisked = unrisked_sales(p, yr, delay[k], float(peak_mult[k]))
             rev = unrisked if bool(success[k]) else 0.0
             dev = p["dev_cost"] if yr < launch else 0.0
             rows.append({"Scenario": "Monte Carlo", "Year": yr, "Product": p["name"],
@@ -1184,8 +1242,8 @@ ASSUME = {
     "mature_growth": mature_kt_growth / 100,
 }
 
-# Launch-model inputs: defaults here, replaced by the editable table in the Patent cliff tab
-launch_products = products_from_df(LAUNCH_DEFAULT_PRODUCTS)
+# Launch-model inputs: defaults here, replaced by the editable tables in the Patent cliff tab
+launch_products = products_from_df(LAUNCH_DEFAULT_PRODUCTS, LAUNCH_SCHEDULE_DEFAULT)
 launch_scn = dict(LAUNCH_SCENARIOS)
 
 
@@ -1354,22 +1412,44 @@ with tabs[3], guarded("Patent cliff"):
             st.info("At least one exclusivity date is unverified. Treat the cliff year as a scenario until each date is checked against a filing.")
 
     with st.expander("Named launch assets (risk-adjusted)", expanded=False):
-        st.caption("Edit every value and write the source of each estimate in the last column. Money in $bn. "
-                   "PoS = probability of technical and regulatory success; revenue is multiplied by PoS, while pre-launch "
-                   "development cost is not. The defaults are illustrative placeholders, not estimates. Add or delete rows as needed.")
+        st.caption("Money in $bn. PoS = probability of technical and regulatory success; revenue is multiplied by PoS, while "
+                   "pre-launch development cost is not. 'Revenue basis' says whether the peak or schedule you enter is before PoS "
+                   "(unrisked) or already multiplied by PoS (risk-adjusted). Peak, PoS and schedules should come from the cited "
+                   "filings or analyst reports; EBIT margin and dev cost are model assumptions unless you source them. "
+                   "Keep company projections and analyst estimates in separate rows and say which is which in the Source column.")
         edited_products = st.data_editor(
             LAUNCH_DEFAULT_PRODUCTS, num_rows="dynamic", key="launch_editor", hide_index=True,
             column_config={
                 "name": st.column_config.TextColumn("Product"),
                 "launch_year": st.column_config.NumberColumn("Launch year", min_value=2025, max_value=2045, step=1, format="%d"),
-                "peak": st.column_config.NumberColumn("Peak sales ($bn)", min_value=0.0, step=0.5),
+                "peak": st.column_config.NumberColumn("Peak sales ($bn)", min_value=0.0, step=0.1),
                 "years_to_peak": st.column_config.NumberColumn("Years to peak", min_value=1, max_value=15, step=1, format="%d"),
                 "pos": st.column_config.NumberColumn("PoS (0-1)", min_value=0.0, max_value=1.0, step=0.05),
-                "margin": st.column_config.NumberColumn("EBIT margin (0-1)", min_value=-1.0, max_value=1.0, step=0.05),
-                "dev_cost": st.column_config.NumberColumn("Dev cost / yr pre-launch ($bn)", min_value=0.0, step=0.1),
+                "basis": st.column_config.SelectboxColumn("Revenue basis", options=["unrisked", "risk-adjusted"]),
+                "margin": st.column_config.NumberColumn("EBIT margin (0-1) - assumption", min_value=-1.0, max_value=1.0, step=0.05),
+                "dev_cost": st.column_config.NumberColumn("Dev cost / yr pre-launch ($bn) - assumption", min_value=0.0, step=0.1),
                 "source": st.column_config.TextColumn("Source"),
             })
-        launch_products = products_from_df(edited_products)
+        st.markdown("**Disclosed annual revenue schedule (optional; replaces the ramp for that product)**")
+        st.caption("Enter one row per product and year from the 14D-9 projection tables, on the same basis as the product row "
+                   "above. Revenue is interpolated linearly between the years entered and held flat after the last year. "
+                   "The product name must match the table above exactly.")
+        edited_sched = st.data_editor(
+            LAUNCH_SCHEDULE_DEFAULT, num_rows="dynamic", key="launch_sched_editor", hide_index=True,
+            column_config={
+                "product": st.column_config.TextColumn("Product (exact name)"),
+                "year": st.column_config.NumberColumn("Year", min_value=2025, max_value=2045, step=1, format="%d"),
+                "revenue": st.column_config.NumberColumn("Revenue ($bn)", min_value=0.0, step=0.05),
+                "source": st.column_config.TextColumn("Source (filing, page)"),
+            })
+        launch_products = products_from_df(edited_products, edited_sched)
+        _known = {str(n).strip() for n in edited_products["name"].dropna()}
+        _unmatched = sorted({str(n).strip() for n in edited_sched["product"].dropna()} - _known)
+        if _unmatched:
+            st.warning("Schedule rows ignored because the product name does not match the table: " + ", ".join(_unmatched))
+        _no_sched = [p["name"] for p in launch_products if not p["schedule"]]
+        if _no_sched:
+            st.info("No disclosed schedule for: " + ", ".join(_no_sched) + ". These use peak sales and the S-curve ramp.")
         st.markdown("**Launch scenario levers**")
         lc = st.columns(3)
         for col, (name, (pm0, km0, dl0)) in zip(lc, LAUNCH_SCENARIOS.items()):
@@ -1899,10 +1979,11 @@ with tabs[3], guarded("Monte Carlo"):
             d0 = rb.number_input("Launch on time (%)", min_value=0.0, max_value=100.0, value=60.0, step=5.0, key="mc_d0")
             d1 = rc.number_input("Delayed 1 year (%)", min_value=0.0, max_value=100.0, value=30.0, step=5.0, key="mc_d1")
             d2 = rd.number_input("Delayed 2 years (%)", min_value=0.0, max_value=100.0, value=10.0, step=5.0, key="mc_d2")
-            st.caption("The named-asset table (peak sales, probability of success, margin, development cost) is used as the centre of each "
-                       "draw; the Bull/Base/Bear launch levers are not used here. The generic pipeline curve, if selected in the sidebar, "
-                       "is scaled by the same replacement factor. When the Keytruda margin is drawn, the other-products margin is "
-                       "recomputed so the starting blended margin stays at the DCF-tab value (unless you overrode it there).")
+            st.caption("The named-asset table (peak sales or disclosed schedule, probability of success, margin, development cost) is used "
+                       "as the centre of each draw; the Bull/Base/Bear launch levers are not used here. The generic pipeline curve, "
+                       "if selected in the sidebar, is scaled by the same replacement factor. When the Keytruda margin is drawn, the "
+                       "other-products margin is recomputed so the starting blended margin stays at the DCF-tab value (unless you "
+                       "overrode it there).")
 
         run_mc = st.button("Run Monte Carlo", type="primary")
 
@@ -2200,10 +2281,11 @@ with tabs[6], guarded("Methodology"):
 - The distributions are assumptions, not evidence. The same seed and inputs reproduce the same results.
 
 **Risk-adjusted launch model (named assets)**
-- Unrisked revenue = peak sales × peak multiplier × S-curve ramp (smoothstep) from the launch year; the peak is reached in the final year of the "years to peak" window.
+- Unrisked revenue: if a disclosed annual revenue schedule is entered for a product (from a Schedule 14D-9 projection table, for example), it is interpolated linearly between the years entered, held flat after the last year and shifted by any scenario launch delay. Otherwise it is peak sales × peak multiplier × S-curve ramp (smoothstep) from the launch year, with the peak reached in the final year of the "years to peak" window.
+- Revenue basis: figures marked "risk-adjusted" are divided by the PoS entered in the table to get unrisked revenue, and the model multiplies by that PoS again, so the deterministic result equals the source figure and PoS is never applied twice. The PoS entered must be the one embedded in the source figure. Company projections (such as 14D-9 management projections) and analyst estimates should be kept in separate rows and labelled in the Source column.
 - Risk-adjusted revenue = probability of success × scenario multiplier (capped at 100%) × unrisked revenue.
 - Risk-adjusted EBIT = risk-adjusted revenue × EBIT margin − development cost. Development cost is spent each year before launch whether or not the drug succeeds, so it is not probability-weighted. The Bear scenario delays launch, which extends the development spend.
-- All product inputs are illustrative placeholders until replaced with sourced estimates (record the source in the table).
+- EBIT margins and development costs are model assumptions unless a source is recorded for them in the table.
 - If the purchase price of the acquired assets is not yet reflected in the debt and cash inputs, enter it in the DCF tab so it is deducted from equity value.
 
 **Revenue forecast models**
