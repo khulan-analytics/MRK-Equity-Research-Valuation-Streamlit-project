@@ -1856,134 +1856,475 @@ with tabs[4], guarded("DCF valuation"):
                    "depends on the beta choice. A beta this low would put the cost of equity barely above the risk-free rate.")
     st.caption("This simplified model is sensitive to assumptions. Verify market capitalization, debt, cash, shares outstanding, beta, and all accounting inputs as of a consistent valuation date.")
 
+
 # ----------------------------- Monte Carlo (patent-cliff side) -----------------------------
-# This block runs after the DCF tab so it can reuse dcf_for(), but it is rendered at the bottom of the Patent cliff tab.
+# Reuses the existing DCF functions and named-asset pipeline model.
 with tabs[3], guarded("Monte Carlo"):
     st.markdown("---")
     st.subheader("Monte Carlo simulation: patent-cliff uncertainty")
-    st.markdown(
-        "Instead of three fixed scenarios, this draws the uncertain cliff assumptions at random thousands of times, builds a revenue "
-        "path for each draw, and values it with the DCF settings from the DCF tab. Each named launch asset either succeeds or fails "
-        "(a Bernoulli draw using its probability of success), rather than being averaged. The output is a distribution of revenue "
-        "and value, not a single number. The distributions below are your assumptions, not evidence.")
 
-    _needed = ("dcf_for", "starting_revenue", "total_ebit_start", "kt_start", "other_start", "override")
+    st.markdown(
+        "This simulation draws uncertain Keytruda erosion, launch timing, growth, margins, "
+        "replacement revenue and WACC. Named Merck pipeline assets are simulated separately: "
+        "each asset either succeeds or fails in each draw. The results are distributions, "
+        "not forecasts. All distributions and financial assumptions are user-defined."
+    )
+
+    _needed = (
+        "dcf_for", "starting_revenue", "total_ebit_start",
+        "kt_start", "other_start", "override"
+    )
+
     if any(name_ not in globals() for name_ in _needed):
-        st.warning("The DCF inputs are not available (the DCF tab may have hit an error), so the simulation cannot run.")
+        st.warning(
+            "The DCF inputs are not available. The DCF tab may have encountered an error."
+        )
     else:
         cy0 = int(cliff_start_year)
+
         with st.expander("Simulation settings and distributions", expanded=True):
             sa, sb, sc = st.columns(3)
-            n_sims = int(sa.number_input("Number of simulations", min_value=100, max_value=5000, value=1000, step=100,
-                                         help="1,000 takes roughly 10 to 30 seconds. More draws give smoother percentiles."))
-            seed = int(sb.number_input("Random seed", min_value=0, max_value=1_000_000, value=42, step=1,
-                                       help="Same seed and same inputs give identical results."))
-            rho = float(sc.slider("Correlation: faster erosion goes with weaker replacement", -0.9, 0.9, 0.3, 0.1,
-                                  help="Positive: when biosimilar erosion is severe, replacement revenue also tends to disappoint. "
-                                       "0 makes them independent, which usually makes the outcome spread look too narrow or too wide."))
 
-            st.markdown("**Keytruda erosion rate (triangular distribution, % per year after the cliff)**")
+            n_sims = int(sa.number_input(
+                "Number of simulations",
+                min_value=100,
+                max_value=5000,
+                value=1000,
+                step=100,
+                key="mc_n_sims",
+                help="More simulations produce smoother percentile estimates."
+            ))
+
+            seed = int(sb.number_input(
+                "Random seed",
+                min_value=0,
+                max_value=1_000_000,
+                value=42,
+                step=1,
+                key="mc_seed"
+            ))
+
+            rho = float(sc.slider(
+                "Correlation: faster erosion goes with weaker replacement",
+                -0.9, 0.9, 0.3, 0.1,
+                key="mc_rho",
+                help=(
+                    "Positive correlation means severe Keytruda erosion tends to occur "
+                    "alongside weaker replacement growth and pipeline sales."
+                )
+            ))
+
+            st.markdown(
+                "**Keytruda erosion rate (triangular distribution, % per year after the cliff)**"
+            )
+
             ea, eb, ec = st.columns(3)
-            e_min = ea.number_input("Minimum (%)", min_value=0.0, max_value=80.0,
-                                    value=float(round(max(0.0, erosion * 0.4), 1)), step=1.0, key="mc_e_min")
-            e_mode = eb.number_input("Most likely (%)", min_value=0.0, max_value=80.0, value=float(erosion), step=1.0, key="mc_e_mode")
-            e_max = ec.number_input("Maximum (%)", min_value=0.0, max_value=80.0,
-                                    value=float(round(min(80.0, erosion * 2.0), 1)), step=1.0, key="mc_e_max")
 
-            st.markdown(f"**First US erosion year (discrete: the sidebar year, {cy0}, and the two years after it; "
-                        f"ex-US follows {int(exus_delay)} years later)**")
-            st.caption("Years before the sidebar year are not drawn: US exclusivity is reported to end in 2028, so erosion cannot "
-                       "start earlier. Move the sidebar year to change the range.")
+            e_min = ea.number_input(
+                "Minimum (%)",
+                min_value=0.0,
+                max_value=80.0,
+                value=float(round(max(0.0, erosion * 0.4), 1)),
+                step=1.0,
+                key="mc_e_min"
+            )
+
+            e_mode = eb.number_input(
+                "Most likely (%)",
+                min_value=0.0,
+                max_value=80.0,
+                value=float(erosion),
+                step=1.0,
+                key="mc_e_mode"
+            )
+
+            e_max = ec.number_input(
+                "Maximum (%)",
+                min_value=0.0,
+                max_value=80.0,
+                value=float(round(min(80.0, erosion * 2.0), 1)),
+                step=1.0,
+                key="mc_e_max"
+            )
+
+            st.markdown(
+                f"**First US erosion year: {cy0}, {cy0 + 1}, or {cy0 + 2}**"
+            )
+
             ya, yb, yc = st.columns(3)
-            p_y0 = ya.number_input(f"{cy0} (%)", min_value=0.0, max_value=100.0, value=50.0, step=5.0, key="mc_p_y0")
-            p_y1 = yb.number_input(f"{cy0 + 1} (%)", min_value=0.0, max_value=100.0, value=30.0, step=5.0, key="mc_p_y1")
-            p_y2 = yc.number_input(f"{cy0 + 2} (%)", min_value=0.0, max_value=100.0, value=20.0, step=5.0, key="mc_p_y2")
 
-            st.markdown("**Other uncertain inputs (normal distributions centred on the current inputs; spread = standard deviation)**")
+            p_y0 = ya.number_input(
+                f"{cy0} (%)", 0.0, 100.0, 50.0, 5.0, key="mc_p_y0"
+            )
+            p_y1 = yb.number_input(
+                f"{cy0 + 1} (%)", 0.0, 100.0, 30.0, 5.0, key="mc_p_y1"
+            )
+            p_y2 = yc.number_input(
+                f"{cy0 + 2} (%)", 0.0, 100.0, 20.0, 5.0, key="mc_p_y2"
+            )
+
+            st.markdown(
+                "**Other uncertain inputs (normal distributions centered on current assumptions)**"
+            )
+
             ga, gb, gc, gd = st.columns(4)
-            sd_nk = ga.number_input("Existing non-Keytruda growth (pts)", min_value=0.0, max_value=10.0, value=1.5, step=0.5, key="mc_sd_nk")
-            sd_pre = gb.number_input("Keytruda pre-cliff growth (pts)", min_value=0.0, max_value=10.0, value=2.0, step=0.5, key="mc_sd_pre")
-            sd_ktm = gc.number_input("Keytruda EBIT margin (pts)", min_value=0.0, max_value=20.0, value=5.0, step=1.0, key="mc_sd_ktm")
-            sd_wacc = gd.number_input("WACC (pts)", min_value=0.0, max_value=3.0, value=0.5, step=0.25, key="mc_sd_wacc")
 
-            st.markdown("**Replacement revenue**")
+            sd_nk = ga.number_input(
+                "Existing non-Keytruda growth (pts)",
+                min_value=0.0, max_value=10.0, value=1.5, step=0.5,
+                key="mc_sd_nk"
+            )
+
+            sd_pre = gb.number_input(
+                "Keytruda pre-cliff growth (pts)",
+                min_value=0.0, max_value=10.0, value=2.0, step=0.5,
+                key="mc_sd_pre"
+            )
+
+            sd_ktm = gc.number_input(
+                "Keytruda EBIT margin (pts)",
+                min_value=0.0, max_value=20.0, value=5.0, step=1.0,
+                key="mc_sd_ktm"
+            )
+
+            sd_wacc = gd.number_input(
+                "WACC (pts)",
+                min_value=0.0, max_value=3.0, value=0.5, step=0.25,
+                key="mc_sd_wacc"
+            )
+
+            st.markdown("**Replacement revenue uncertainty**")
+
             ra, rb, rc, rd = st.columns(4)
-            sigma = ra.number_input("Peak-sales / pipeline uncertainty (lognormal sigma)", min_value=0.0, max_value=1.0, value=0.30,
-                                    step=0.05, key="mc_sigma",
-                                    help="0.30 means peak sales are typically within about +/-35% of the table value (1 sigma). "
-                                         "Part of it is shared across all assets and tied to the correlation above.")
-            d0 = rb.number_input("Launch on time (%)", min_value=0.0, max_value=100.0, value=60.0, step=5.0, key="mc_d0")
-            d1 = rc.number_input("Delayed 1 year (%)", min_value=0.0, max_value=100.0, value=30.0, step=5.0, key="mc_d1")
-            d2 = rd.number_input("Delayed 2 years (%)", min_value=0.0, max_value=100.0, value=10.0, step=5.0, key="mc_d2")
-            st.caption("The named-asset table (peak sales, probability of success, margin, development cost) is used as the centre of each "
-                       "draw; the Bull/Base/Bear launch levers are not used here. The generic pipeline curve, if selected in the sidebar, "
-                       "is scaled by the same replacement factor. When the Keytruda margin is drawn, the other-products margin is "
-                       "recomputed so the starting blended margin stays at the DCF-tab value (unless you overrode it there).")
 
-        run_mc = st.button("Run Monte Carlo", type="primary")
+            sigma = ra.number_input(
+                "Peak-sales uncertainty (lognormal sigma)",
+                min_value=0.0,
+                max_value=1.0,
+                value=0.30,
+                step=0.05,
+                key="mc_sigma",
+                help=(
+                    "Controls uncertainty in generic pipeline and named-asset peak sales. "
+                    "The lognormal multipliers are adjusted to have an expected value of 1.0."
+                )
+            )
+
+            d0 = rb.number_input(
+                "Launch on time (%)",
+                0.0, 100.0, 60.0, 5.0, key="mc_d0"
+            )
+
+            d1 = rc.number_input(
+                "Delayed 1 year (%)",
+                0.0, 100.0, 30.0, 5.0, key="mc_d1"
+            )
+
+            d2 = rd.number_input(
+                "Delayed 2 years (%)",
+                0.0, 100.0, 10.0, 5.0, key="mc_d2"
+            )
+
+            st.caption(
+                "MK-1406 and MK-4208 use their individual probability-of-success assumptions "
+                "from the named launch-assets table. Each asset has its own success/failure "
+                "draw and launch-delay draw. The peak-sales multipliers are uncertain, "
+                "but their expected value is 1.0."
+            )
+
+            st.caption(
+                "Growth draws are bounded to avoid implausibly extreme normal-distribution "
+                "outcomes: existing non-Keytruda growth is limited to -20% through +20%, "
+                "and pre-cliff Keytruda growth to -20% through +30%. These are model guardrails, "
+                "not Merck guidance."
+            )
+
+        run_mc = st.button(
+            "Run Monte Carlo",
+            type="primary",
+            key="run_monte_carlo"
+        )
 
         if run_mc:
             probs_year = np.array([p_y0, p_y1, p_y2], dtype=float)
             probs_delay = np.array([d0, d1, d2], dtype=float)
+
             if not (e_min <= e_mode <= e_max):
-                st.error("Erosion distribution needs minimum <= most likely <= maximum.")
+                st.error(
+                    "Erosion distribution needs minimum <= most likely <= maximum."
+                )
+
             elif probs_year.sum() <= 0 or probs_delay.sum() <= 0:
-                st.error("Probabilities for the first erosion year and for launch delay must each sum to more than zero.")
+                st.error(
+                    "The erosion-year probabilities and launch-delay probabilities "
+                    "must each sum to more than zero."
+                )
+
             else:
-                probs_year, probs_delay = probs_year / probs_year.sum(), probs_delay / probs_delay.sum()
+                probs_year = probs_year / probs_year.sum()
+                probs_delay = probs_delay / probs_delay.sum()
+
                 rng = np.random.default_rng(seed)
                 n = n_sims
+
+                # ---------------------------------------------------------
+                # 1. Correlated uncertainty factors
+                # ---------------------------------------------------------
                 z_e = rng.standard_normal(n)
-                z_w = rho * z_e + np.sqrt(1.0 - rho ** 2) * rng.standard_normal(n)   # replacement weakness, correlated with erosion
-                lo, hi, mode_f = e_min / 100, e_max / 100, e_mode / 100
+
+                z_w = (
+                    rho * z_e
+                    + np.sqrt(1.0 - rho ** 2) * rng.standard_normal(n)
+                )
+
+                # ---------------------------------------------------------
+                # 2. Triangular Keytruda erosion distribution
+                # ---------------------------------------------------------
+                lo = e_min / 100
+                hi = e_max / 100
+                mode_f = e_mode / 100
+
                 if hi - lo > 1e-9:
                     u = np.clip(stats.norm.cdf(z_e), 1e-6, 1 - 1e-6)
-                    eros = stats.triang.ppf(u, (mode_f - lo) / (hi - lo), loc=lo, scale=hi - lo)
+
+                    eros = stats.triang.ppf(
+                        u,
+                        (mode_f - lo) / (hi - lo),
+                        loc=lo,
+                        scale=hi - lo
+                    )
                 else:
                     eros = np.full(n, lo)
-                nk_growth = ASSUME["non_key_growth"] - z_w * sd_nk / 100
-                pre_g = rng.normal(ASSUME["pre_growth"], sd_pre / 100, n)
-                ktm_draw = np.clip(rng.normal(kt_m, sd_ktm / 100, n), -0.10, 0.95)
-                w_shift = rng.normal(0.0, sd_wacc / 100, n)
-                rep_factor = np.exp(-sigma * z_w)                      # >1 means stronger replacement revenue
-                cliff_years = rng.choice([cy0, cy0 + 1, cy0 + 2], size=n, p=probs_year)
 
-                use_named = rev_source != SRC_GENERIC and len(launch_products) > 0
-                P = len(launch_products)
+                # ---------------------------------------------------------
+                # 3. Growth and margin distributions
+                # ---------------------------------------------------------
+                nk_growth_raw = (
+                    ASSUME["non_key_growth"] - z_w * sd_nk / 100
+                )
+
+                pre_g_raw = rng.normal(
+                    ASSUME["pre_growth"],
+                    sd_pre / 100,
+                    n
+                )
+
+                nk_growth = np.clip(
+                    nk_growth_raw, -0.20, 0.20
+                )
+
+                pre_g = np.clip(
+                    pre_g_raw, -0.20, 0.30
+                )
+
+                nk_growth_clipped = (
+                    np.abs(nk_growth - nk_growth_raw) > 1e-12
+                )
+
+                pre_growth_clipped = (
+                    np.abs(pre_g - pre_g_raw) > 1e-12
+                )
+
+                ktm_draw = np.clip(
+                    rng.normal(kt_m, sd_ktm / 100, n),
+                    -0.10,
+                    0.95
+                )
+
+                kt_margin_at_boundary = (
+                    (ktm_draw <= -0.10 + 1e-12)
+                    | (ktm_draw >= 0.95 - 1e-12)
+                )
+
+                # ---------------------------------------------------------
+                # 4. WACC distribution
+                # ---------------------------------------------------------
+                w_shift = rng.normal(
+                    0.0,
+                    sd_wacc / 100,
+                    n
+                )
+
+                wacc_draw = wacc + w_shift
+
+                # ---------------------------------------------------------
+                # 5. Mean-one lognormal replacement multipliers
+                # ---------------------------------------------------------
+                # E[exp(-0.5*sigma^2 - sigma*Z)] = 1.
+                # This prevents a systematic upward bias in expected sales.
+                with np.errstate(over="ignore", invalid="ignore"):
+                    rep_factor = np.exp(
+                        -0.5 * sigma ** 2 - sigma * z_w
+                    )
+
+                cliff_years = rng.choice(
+                    [cy0, cy0 + 1, cy0 + 2],
+                    size=n,
+                    p=probs_year
+                )
+
+                # ---------------------------------------------------------
+                # 6. Named Merck pipeline assets
+                # ---------------------------------------------------------
+                use_named = (
+                    rev_source != SRC_GENERIC
+                    and len(launch_products) > 0
+                )
+
+                P = len(launch_products) if use_named else 0
+
                 if use_named:
-                    pos_arr = np.array([p["pos"] for p in launch_products], dtype=float)
-                    success = rng.random((n, P)) < pos_arr
-                    delays = rng.choice([0, 1, 2], size=(n, P), p=probs_delay)
-                    idio = np.exp(0.5 * sigma * rng.standard_normal((n, P)))
+                    asset_names = [
+                        p["name"] for p in launch_products
+                    ]
+
+                    # Individual probability of success for each asset.
+                    pos_arr = np.array(
+                        [p["pos"] for p in launch_products],
+                        dtype=float
+                    )
+
+                    success = (
+                        rng.random((n, P)) < pos_arr
+                    )
+
+                    # Each asset receives its own launch-delay draw.
+                    delays = rng.choice(
+                        [0, 1, 2],
+                        size=(n, P),
+                        p=probs_delay
+                    )
+
+                    # Asset-specific lognormal uncertainty.
+                    # Half of sigma is allocated to the idiosyncratic component.
+                    idio_sigma = 0.5 * sigma
+
+                    idio = np.exp(
+                        -0.5 * idio_sigma ** 2
+                        + idio_sigma * rng.standard_normal((n, P))
+                    )
+
+                    # Shared replacement factor x asset-specific factor.
+                    peak_mult = rep_factor[:, None] * idio
+
                 else:
+                    asset_names = []
                     success = np.zeros((n, 0), dtype=bool)
                     delays = np.zeros((n, 0), dtype=int)
-                    idio = np.zeros((n, 0))
+                    peak_mult = np.zeros((n, 0), dtype=float)
 
-                totals, kt_paths, ps_vals, eq_vals = [], [], [], []
-                bar = st.progress(0.0, text="Running simulations...")
+                # ---------------------------------------------------------
+                # 7. Run every simulated revenue path and DCF
+                # ---------------------------------------------------------
+                totals = []
+                kt_paths = []
+                ps_vals = []
+                eq_vals = []
+                g_used_vals = []
+                other_margin_vals = []
+                other_margin_outside_range = []
+
+                bar = st.progress(
+                    0.0,
+                    text="Running simulations..."
+                )
+
                 for i in range(n):
-                    launch_df = (realized_launch(launch_products, forecast_years, base_year, success[i],
-                                                 rep_factor[i] * idio[i], delays[i]) if use_named else None)
-                    a_i = {**ASSUME, "erosion": float(eros[i]), "non_key_growth": float(nk_growth[i]),
-                           "pre_growth": float(pre_g[i]), "cliff_year": int(cliff_years[i])}
-                    sp_i = {"mc": {"erosion_mult": 1.0, "growth_adj": 0.0, "pipeline_mult": float(rep_factor[i])}}
-                    path_i = build_path(starting_revenue, keytruda_revenue, forecast_years, base_year, a_i, "mc", sp_i,
-                                        launch=launch_df, use_generic=(rev_source != SRC_NAMED))
-                    # Keep the starting blended margin fixed: re-solve the other-products margin for this Keytruda margin draw
+                    if use_named:
+                        launch_df = realized_launch(
+                            launch_products,
+                            forecast_years,
+                            base_year,
+                            success[i],
+                            peak_mult[i],
+                            delays[i]
+                        )
+                    else:
+                        launch_df = None
+
+                    a_i = {
+                        **ASSUME,
+                        "erosion": float(eros[i]),
+                        "non_key_growth": float(nk_growth[i]),
+                        "pre_growth": float(pre_g[i]),
+                        "cliff_year": int(cliff_years[i])
+                    }
+
+                    sp_i = {
+                        "mc": {
+                            "erosion_mult": 1.0,
+                            "growth_adj": 0.0,
+                            "pipeline_mult": float(rep_factor[i])
+                        }
+                    }
+
+                    path_i = build_path(
+                        starting_revenue,
+                        keytruda_revenue,
+                        forecast_years,
+                        base_year,
+                        a_i,
+                        "mc",
+                        sp_i,
+                        launch=launch_df,
+                        use_generic=(rev_source != SRC_NAMED)
+                    )
+
+                    # Preserve the starting blended EBIT margin exactly
+                    # when the other-products margin is not overridden.
                     if (not override) and other_start > 0:
-                        om_i = float(np.clip((total_ebit_start - kt_start * float(ktm_draw[i])) / other_start, -0.10, 0.60))
+                        om_i = (
+                            total_ebit_start
+                            - kt_start * float(ktm_draw[i])
+                        ) / other_start
+
+                        # Do NOT silently clip this margin.
+                        # Record if it falls outside the ordinary input range.
+                        om_outside = (
+                            om_i < -0.10 or om_i > 0.60
+                        )
                     else:
                         om_i = None
-                    _, r_i = dcf_for(path_i, w=wacc + float(w_shift[i]), ktm=float(ktm_draw[i]), om=om_i)
-                    totals.append(path_i["Total revenue"].to_numpy())
-                    kt_paths.append(path_i["Keytruda"].to_numpy())
+                        om_outside = False
+
+                    _, r_i = dcf_for(
+                        path_i,
+                        w=float(wacc_draw[i]),
+                        ktm=float(ktm_draw[i]),
+                        om=om_i
+                    )
+
+                    totals.append(
+                        path_i["Total revenue"].to_numpy(dtype=float)
+                    )
+
+                    kt_paths.append(
+                        path_i["Keytruda"].to_numpy(dtype=float)
+                    )
+
                     ps_vals.append(r_i["per_share"])
                     eq_vals.append(r_i["eq"])
+                    g_used_vals.append(r_i["g_used"])
+
+                    other_margin_vals.append(
+                        om_i if om_i is not None else np.nan
+                    )
+
+                    other_margin_outside_range.append(
+                        int(om_outside)
+                    )
+
                     if (i + 1) % 25 == 0 or i + 1 == n:
-                        bar.progress((i + 1) / n, text=f"Running simulations... {i + 1}/{n}")
+                        bar.progress(
+                            (i + 1) / n,
+                            text=f"Running simulations... {i + 1}/{n}"
+                        )
+
                 bar.empty()
 
+                # ---------------------------------------------------------
+                # 8. Save all simulation inputs and outputs
+                # ---------------------------------------------------------
                 draws = pd.DataFrame({
                     "Keytruda erosion rate": eros,
                     "First erosion year (US)": cliff_years.astype(float),
@@ -1991,114 +2332,483 @@ with tabs[3], guarded("Monte Carlo"):
                     "Keytruda pre-cliff growth": pre_g,
                     "Keytruda EBIT margin": ktm_draw,
                     "WACC shift": w_shift,
-                    "Replacement revenue factor (higher = stronger)": rep_factor,
-                    "Named launch successes (count)": success.sum(axis=1).astype(float) if use_named else np.zeros(n),
+                    "WACC drawn": wacc_draw,
+                    "Terminal growth used": g_used_vals,
+                    "Replacement revenue factor": rep_factor,
+                    "Existing growth clipped": nk_growth_clipped.astype(int),
+                    "Pre-cliff growth clipped": pre_growth_clipped.astype(int),
+                    "Keytruda margin at boundary": kt_margin_at_boundary.astype(int),
+                    "Other-products margin draw": other_margin_vals,
+                    "Other margin outside -10% to 60%": other_margin_outside_range,
+                    "Named launch successes (count)": (
+                        success.sum(axis=1).astype(float)
+                        if use_named else np.zeros(n)
+                    )
                 })
-                ps_series = pd.Series(ps_vals, dtype=float)
-                eq_series = pd.Series(eq_vals, dtype=float)
+
+                # Add a separate success indicator for each named asset.
+                if use_named:
+                    for j, asset_name in enumerate(asset_names):
+                        draws[f"Success: {asset_name}"] = (
+                            success[:, j].astype(int)
+                        )
+
+                        draws[f"Launch delay: {asset_name}"] = (
+                            delays[:, j].astype(int)
+                        )
+
+                ps_series = pd.Series(
+                    ps_vals,
+                    dtype=float
+                )
+
+                eq_series = pd.Series(
+                    eq_vals,
+                    dtype=float
+                )
+
                 st.session_state["mc_results"] = {
-                    "draws": draws, "totals": np.array(totals), "kt": np.array(kt_paths),
-                    "years": list(range(base_year + 1, base_year + forecast_years + 1)),
-                    "per_share": ps_series, "equity": eq_series, "n": n, "seed": seed, "use_named": use_named,
-                    "start_revenue": float(starting_revenue),
+                    "draws": draws,
+                    "totals": np.asarray(totals, dtype=float),
+                    "kt": np.asarray(kt_paths, dtype=float),
+                    "years": list(
+                        range(
+                            base_year + 1,
+                            base_year + forecast_years + 1
+                        )
+                    ),
+                    "per_share": ps_series,
+                    "equity": eq_series,
+                    "n": n,
+                    "seed": seed,
+                    "use_named": use_named,
+                    "asset_names": asset_names,
+                    "start_revenue": float(starting_revenue)
                 }
 
+        # -------------------------------------------------------------
+        # 9. Display results from the latest simulation
+        # -------------------------------------------------------------
         mc = st.session_state.get("mc_results")
+
         if mc is None:
-            st.info("Set the distributions above and click **Run Monte Carlo**.")
+            st.info(
+                "Set the distributions above and click Run Monte Carlo."
+            )
+
         else:
             years_mc = mc["years"]
-            use_ps_mc = bool(mc["per_share"].notna().any())
-            vals = (mc["per_share"] if use_ps_mc else mc["equity"])
-            val_label = "Value per share ($)" if use_ps_mc else "Equity value ($bn)"
-            ok = vals.notna()
+
+            use_ps_mc = bool(
+                mc["per_share"].notna().any()
+            )
+
+            vals = (
+                mc["per_share"]
+                if use_ps_mc
+                else mc["equity"]
+            )
+
+            val_label = (
+                "Value per share ($)"
+                if use_ps_mc
+                else "Equity value ($bn)"
+            )
+
+            ok = vals.notna() & np.isfinite(vals)
             n_bad = int((~ok).sum())
-            st.caption(f"Results of the last run: {mc['n']:,} simulations, seed {mc['seed']}. They reflect the settings at the time you "
-                       "clicked Run, so click again after changing anything.")
+            invalid_pct = n_bad / mc["n"] * 100
+
+            st.caption(
+                f"Results of the last run: {mc['n']:,} simulations, "
+                f"seed {mc['seed']}. Run the simulation again after "
+                "changing assumptions."
+            )
+
+            if n_bad:
+                st.warning(
+                    f"{n_bad:,} of {mc['n']:,} simulations "
+                    f"({invalid_pct:.1f}%) produced an invalid DCF valuation. "
+                    "These draws are excluded from valuation statistics. "
+                    "The usual reason is WACC at or below the terminal growth "
+                    "rate used in that draw."
+                )
+
+            if invalid_pct > 5:
+                st.warning(
+                    "More than 5% of simulations are invalid. Review the "
+                    "WACC distribution, terminal growth assumption and "
+                    "terminal-growth cap before interpreting the results."
+                )
+
             if not ok.any():
-                st.warning("No simulation produced a valid valuation (WACC must exceed terminal growth and the horizon must end after "
-                           "the valuation date). Check the DCF tab.")
+                st.error(
+                    "No simulation produced a valid valuation. "
+                    "Review the DCF settings."
+                )
+
             else:
-                if n_bad:
-                    st.warning(f"{n_bad} of {mc['n']:,} draws produced no valid valuation (usually WACC at or below terminal growth) "
-                               "and are excluded from the value statistics.")
                 v = vals[ok]
-                q = v.quantile([0.05, 0.25, 0.50, 0.75, 0.95])
 
-                st.markdown("#### Distribution of intrinsic value")
+                q = v.quantile([
+                    0.05, 0.25, 0.50, 0.75, 0.95
+                ])
+
+                st.markdown(
+                    "#### Distribution of intrinsic value"
+                )
+
                 m1, m2, m3, m4 = st.columns(4)
-                m1.metric("Median", f"{q[0.50]:,.2f}")
-                m2.metric("Mean", f"{v.mean():,.2f}")
-                m3.metric("5th to 95th percentile", f"{q[0.05]:,.1f} to {q[0.95]:,.1f}")
-                if use_ps_mc and pd.notna(current_price) and current_price > 0:
-                    m4.metric("Probability value > current price", f"{(v > current_price).mean() * 100:.0f}%")
+
+                m1.metric(
+                    "Median",
+                    f"{q[0.50]:,.2f}"
+                )
+
+                m2.metric(
+                    "Mean",
+                    f"{v.mean():,.2f}"
+                )
+
+                m3.metric(
+                    "5th to 95th percentile",
+                    f"{q[0.05]:,.1f} to {q[0.95]:,.1f}"
+                )
+
+                if (
+                    use_ps_mc
+                    and pd.notna(current_price)
+                    and current_price > 0
+                ):
+                    m4.metric(
+                        "Probability value > current price",
+                        f"{(v > current_price).mean() * 100:.1f}%"
+                    )
                 else:
-                    m4.metric("Valid draws", f"{int(ok.sum()):,}")
-                fig_h = px.histogram(v.rename(val_label), x=val_label, nbins=40, title=f"Simulated {val_label.lower()}")
-                fig_h.add_vline(x=float(q[0.50]), line_dash="dash", annotation_text="median")
-                if use_ps_mc and pd.notna(current_price) and current_price > 0:
-                    fig_h.add_vline(x=float(current_price), line_color="red", annotation_text="current price")
-                fig_h.update_layout(yaxis_title="Number of simulations", showlegend=False)
-                st.plotly_chart(fig_h, key="mc_hist")
-                st.dataframe(q.rename(val_label).rename_axis("Percentile").to_frame().rename(
-                    index=lambda x: f"{int(x * 100)}th").style.format("{:,.2f}"))
+                    m4.metric(
+                        "Valid draws",
+                        f"{int(ok.sum()):,}"
+                    )
 
+                fig_h = px.histogram(
+                    v.rename(val_label),
+                    x=val_label,
+                    nbins=40,
+                    title=f"Simulated {val_label.lower()}"
+                )
+
+                fig_h.add_vline(
+                    x=float(q[0.50]),
+                    line_dash="dash",
+                    annotation_text="Median"
+                )
+
+                if (
+                    use_ps_mc
+                    and pd.notna(current_price)
+                    and current_price > 0
+                ):
+                    fig_h.add_vline(
+                        x=float(current_price),
+                        line_color="red",
+                        annotation_text="Current price"
+                    )
+
+                fig_h.update_layout(
+                    yaxis_title="Number of simulations",
+                    showlegend=False
+                )
+
+                st.plotly_chart(
+                    fig_h,
+                    key="mc_hist"
+                )
+
+                st.dataframe(
+                    q.rename(val_label)
+                    .rename_axis("Percentile")
+                    .to_frame()
+                    .rename(
+                        index=lambda x: f"{int(x * 100)}th"
+                    )
+                    .style.format("{:,.2f}")
+                )
+
+                # -----------------------------------------------------
+                # 10. Revenue fan chart
+                # -----------------------------------------------------
                 st.markdown("#### Revenue fan chart")
-                tot, ktp = mc["totals"], mc["kt"]
-                pc = np.percentile(tot, [5, 25, 50, 75, 95], axis=0)
-                det = make_path(starting_revenue, keytruda_revenue, "Base")
+
+                tot = mc["totals"]
+                ktp = mc["kt"]
+
+                pc = np.percentile(
+                    tot,
+                    [5, 25, 50, 75, 95],
+                    axis=0
+                )
+
+                det = make_path(
+                    starting_revenue,
+                    keytruda_revenue,
+                    "Base"
+                )
+
                 fig_f = go.Figure()
-                fig_f.add_trace(go.Scatter(x=years_mc, y=pc[4], line=dict(width=0), showlegend=False, hoverinfo="skip"))
-                fig_f.add_trace(go.Scatter(x=years_mc, y=pc[0], fill="tonexty", fillcolor="rgba(99,110,250,0.15)",
-                                           line=dict(width=0), name="5th to 95th percentile"))
-                fig_f.add_trace(go.Scatter(x=years_mc, y=pc[3], line=dict(width=0), showlegend=False, hoverinfo="skip"))
-                fig_f.add_trace(go.Scatter(x=years_mc, y=pc[1], fill="tonexty", fillcolor="rgba(99,110,250,0.35)",
-                                           line=dict(width=0), name="25th to 75th percentile"))
-                fig_f.add_trace(go.Scatter(x=years_mc, y=pc[2], mode="lines+markers", name="Simulated median",
-                                           line=dict(color="rgb(99,110,250)")))
-                fig_f.add_trace(go.Scatter(x=det["Year"], y=det["Total revenue"], mode="lines", name="Deterministic Base case",
-                                           line=dict(color="black", dash="dash")))
-                fig_f.update_layout(title="Total revenue: simulated range vs Base scenario", xaxis_title="Year",
-                                    yaxis_title="Revenue ($bn)")
-                st.plotly_chart(fig_f, key="mc_fan")
 
-                final_tot, final_kt = tot[:, -1], ktp[:, -1]
+                fig_f.add_trace(go.Scatter(
+                    x=years_mc,
+                    y=pc[4],
+                    line=dict(width=0),
+                    showlegend=False,
+                    hoverinfo="skip"
+                ))
+
+                fig_f.add_trace(go.Scatter(
+                    x=years_mc,
+                    y=pc[0],
+                    fill="tonexty",
+                    fillcolor="rgba(99,110,250,0.15)",
+                    line=dict(width=0),
+                    name="5th to 95th percentile"
+                ))
+
+                fig_f.add_trace(go.Scatter(
+                    x=years_mc,
+                    y=pc[3],
+                    line=dict(width=0),
+                    showlegend=False,
+                    hoverinfo="skip"
+                ))
+
+                fig_f.add_trace(go.Scatter(
+                    x=years_mc,
+                    y=pc[1],
+                    fill="tonexty",
+                    fillcolor="rgba(99,110,250,0.35)",
+                    line=dict(width=0),
+                    name="25th to 75th percentile"
+                ))
+
+                fig_f.add_trace(go.Scatter(
+                    x=years_mc,
+                    y=pc[2],
+                    mode="lines+markers",
+                    name="Simulated median",
+                    line=dict(color="rgb(99,110,250)")
+                ))
+
+                fig_f.add_trace(go.Scatter(
+                    x=det["Year"],
+                    y=det["Total revenue"],
+                    mode="lines",
+                    name="Deterministic Base case",
+                    line=dict(color="black", dash="dash")
+                ))
+
+                fig_f.update_layout(
+                    title="Total revenue: simulated range vs Base scenario",
+                    xaxis_title="Year",
+                    yaxis_title="Revenue ($bn)"
+                )
+
+                st.plotly_chart(
+                    fig_f,
+                    key="mc_fan"
+                )
+
+                # -----------------------------------------------------
+                # 11. Final-year revenue metrics
+                # -----------------------------------------------------
+                final_tot = tot[:, -1]
+                final_kt = ktp[:, -1]
+
                 f1, f2, f3 = st.columns(3)
-                f1.metric(f"Median total revenue, {years_mc[-1]}", fmt_bn(float(np.median(final_tot))))
-                f2.metric(f"Median Keytruda revenue, {years_mc[-1]}", fmt_bn(float(np.median(final_kt))))
-                f3.metric(f"Probability {years_mc[-1]} revenue >= starting revenue",
-                          f"{(final_tot >= mc['start_revenue']).mean() * 100:.0f}%")
+
+                f1.metric(
+                    f"Median total revenue, {years_mc[-1]}",
+                    fmt_bn(float(np.median(final_tot)))
+                )
+
+                f2.metric(
+                    f"Median Keytruda revenue, {years_mc[-1]}",
+                    fmt_bn(float(np.median(final_kt)))
+                )
+
+                f3.metric(
+                    f"Probability {years_mc[-1]} revenue >= starting revenue",
+                    f"{(final_tot >= mc['start_revenue']).mean() * 100:.1f}%"
+                )
+
                 trough = tot.min(axis=1)
-                st.caption(f"Median lowest annual revenue over the horizon: {fmt_bn(float(np.median(trough)))}; "
-                           f"5th percentile: {fmt_bn(float(np.percentile(trough, 5)))}. "
-                           "The share of simulations ending above starting revenue shows how often replacement revenue fully offsets the cliff.")
 
+                st.caption(
+                    f"Median lowest annual revenue over the horizon: "
+                    f"{fmt_bn(float(np.median(trough)))}; "
+                    f"5th percentile: {fmt_bn(float(np.percentile(trough, 5)))}. "
+                    "This shows how often replacement revenue offsets the Keytruda decline."
+                )
+
+                # -----------------------------------------------------
+                # 12. Drivers of valuation
+                # -----------------------------------------------------
                 st.markdown("#### What drives the result")
-                dr = mc["draws"].loc[ok.values]
-                rank_corr = dr.corrwith(v.reset_index(drop=True).set_axis(dr.index), method="spearman").dropna()
-                if not rank_corr.empty:
-                    rc_df = rank_corr.rename("Rank correlation with value").reset_index().rename(columns={"index": "Input"})
-                    rc_df = rc_df.reindex(rc_df["Rank correlation with value"].abs().sort_values().index)
-                    st.plotly_chart(px.bar(rc_df, x="Rank correlation with value", y="Input", orientation="h",
-                                           title="Spearman rank correlation between each input and value"), key="mc_drivers")
-                    st.caption("Positive means higher input values go with higher value; negative the opposite. This shows which "
-                               "assumptions matter most and is not a causal estimate. Correlated inputs share influence.")
-                if mc["use_named"]:
-                    succ = mc["draws"]["Named launch successes (count)"]
-                    st.caption("Share of simulations by number of named launch assets that succeeded: "
-                               + ", ".join(f"{int(k)} assets: {c / len(succ) * 100:.0f}%" for k, c in succ.value_counts().sort_index().items()))
 
+                dr = mc["draws"].loc[ok.values].copy()
+
+                v_aligned = v.reset_index(drop=True)
+                v_aligned.index = dr.index
+
+                rank_corr = (
+                    dr.corrwith(
+                        v_aligned,
+                        method="spearman"
+                    )
+                    .dropna()
+                )
+
+                if not rank_corr.empty:
+                    rc_df = (
+                        rank_corr
+                        .rename("Rank correlation with value")
+                        .reset_index()
+                        .rename(columns={"index": "Input"})
+                    )
+
+                    rc_df = rc_df.reindex(
+                        rc_df["Rank correlation with value"]
+                        .abs()
+                        .sort_values()
+                        .index
+                    )
+
+                    st.plotly_chart(
+                        px.bar(
+                            rc_df,
+                            x="Rank correlation with value",
+                            y="Input",
+                            orientation="h",
+                            title=(
+                                "Spearman rank correlation between "
+                                "each input and value"
+                            )
+                        ),
+                        key="mc_drivers"
+                    )
+
+                    st.caption(
+                        "Positive values mean higher input values are associated "
+                        "with higher simulated value; negative values mean the "
+                        "opposite. These are associations, not causal estimates."
+                    )
+
+                # -----------------------------------------------------
+                # 13. Individual named-asset success rates
+                # -----------------------------------------------------
+                if mc["use_named"]:
+                    st.markdown(
+                        "#### Named Merck pipeline outcomes"
+                    )
+
+                    asset_rows = []
+
+                    for asset_name in mc["asset_names"]:
+                        success_col = f"Success: {asset_name}"
+                        delay_col = f"Launch delay: {asset_name}"
+
+                        if success_col in mc["draws"]:
+                            asset_rows.append({
+                                "Asset": asset_name,
+                                "Simulated success rate (%)": (
+                                    mc["draws"][success_col].mean() * 100
+                                ),
+                                "Average launch delay (years)": (
+                                    mc["draws"][delay_col].mean()
+                                )
+                            })
+
+                    if asset_rows:
+                        st.dataframe(
+                            pd.DataFrame(asset_rows).style.format({
+                                "Simulated success rate (%)": "{:.1f}%",
+                                "Average launch delay (years)": "{:.2f}"
+                            }),
+                            hide_index=True
+                        )
+
+                # -----------------------------------------------------
+                # 14. Assumption diagnostics
+                # -----------------------------------------------------
+                st.markdown(
+                    "#### Simulation assumption diagnostics"
+                )
+
+                diagnostic_cols = st.columns(4)
+
+                diagnostic_cols[0].metric(
+                    "Invalid DCF draws",
+                    f"{invalid_pct:.1f}%"
+                )
+
+                diagnostic_cols[1].metric(
+                    "Existing growth clipped",
+                    f"{mc['draws']['Existing growth clipped'].mean() * 100:.1f}%"
+                )
+
+                diagnostic_cols[2].metric(
+                    "Pre-cliff growth clipped",
+                    f"{mc['draws']['Pre-cliff growth clipped'].mean() * 100:.1f}%"
+                )
+
+                diagnostic_cols[3].metric(
+                    "Other margin outside -10% to 60%",
+                    f"{mc['draws']['Other margin outside -10% to 60%'].mean() * 100:.1f}%"
+                )
+
+                st.caption(
+                    "A high clipping percentage means the assumed distributions "
+                    "frequently reach the model's guardrails. Review those inputs "
+                    "rather than treating the clipped distribution as an unrestricted normal distribution."
+                )
+
+            # ---------------------------------------------------------
+            # 15. Export every simulation
+            # ---------------------------------------------------------
             export = mc["draws"].copy()
-            export["Value per share ($)"] = mc["per_share"].values
-            export["Equity value ($bn)"] = mc["equity"].values
-            export[f"Total revenue {years_mc[-1]} ($bn)"] = mc["totals"][:, -1]
-            st.download_button("Download simulation draws and results CSV", export.to_csv(index=False).encode(),
-                               "mrk_monte_carlo.csv", "text/csv")
-            st.caption("Limitations: the results are only as good as the distributions, which are assumptions. Failed launches keep "
-                       "spending development cost until the (delayed) launch year. D&A, CapEx, NWC and net debt are held at the "
-                       "DCF-tab values, apart from the Keytruda margin and WACC draws. The US share and ex-US delay are fixed at the "
-                       "sidebar values. Terminal-growth capping from the sidebar applies in every draw. Not a forecast or "
-                       "investment advice.")
+
+            export["Value per share ($)"] = (
+                mc["per_share"].values
+            )
+
+            export["Equity value ($bn)"] = (
+                mc["equity"].values
+            )
+
+            export[f"Total revenue {years_mc[-1]} ($bn)"] = (
+                mc["totals"][:, -1]
+            )
+
+            st.download_button(
+                "Download simulation draws and results CSV",
+                export.to_csv(index=False).encode(),
+                "mrk_monte_carlo.csv",
+                "text/csv"
+            )
+
+            st.caption(
+                "Limitations: the distributions are assumptions, not company guidance. "
+                "A successful pipeline asset is assumed to reach the market after its "
+                "simulated launch delay; a failed asset earns no revenue. Development "
+                "cost is still incurred until the delayed launch year, even if the asset "
+                "fails. D&A, CapEx, NWC, tax, debt, cash and other claims remain based "
+                "on the DCF-tab assumptions. The model does not separately forecast "
+                "the acquisition purchase prices as future cash outflows. Do not deduct "
+                "an acquisition payment again in other claims if it has already been paid "
+                "and is reflected in the balance sheet. Only include unpaid acquisition "
+                "obligations that are not already reflected in debt or cash. "
+                "This is a scenario model, not a forecast or investment advice."
+            )
+
 
 # ----------------------------- Peer comparison -----------------------------
 with tabs[5], guarded("Peer comparison"):
