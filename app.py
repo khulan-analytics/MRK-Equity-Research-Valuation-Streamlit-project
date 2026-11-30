@@ -70,37 +70,16 @@ LAUNCH_SCENARIOS = {"Bull": (1.15, 1.30, 0), "Base": (1.00, 1.00, 0), "Bear": (0
 SRC_NAMED, SRC_GENERIC, SRC_BOTH = ("Named launch assets only", "Generic pipeline assumption only",
                                     "Generic + named launch assets")
 
-
-# Keytruda loss-of-exclusivity assumptions by region
-# Years are modeling inputs and should be verified against the applicable patent disclosures.
-
+# Keytruda loss-of-exclusivity dates by region. These are widely reported figures, NOT verified against a filing.
+# Check each row against Merck's latest 10-K (patent / market exclusivity disclosures), record the source, and tick
+# "verified" only when you have done so. The table is a checklist; the model uses the sidebar's first erosion year
+# (US) and the ex-US delay.
 EXCLUSIVITY_DEFAULTS = pd.DataFrame([
-    {
-        "region": "United States",
-        "year": 2028,
-        "source": "Merck patent disclosure - verify applicable patent",
-        "verified": False
-    },
-    {
-        "region": "China",
-        "year": 2028,
-        "source": "Reported patent schedule - verify local rights",
-        "verified": False
-    },
-    {
-        "region": "European Union",
-        "year": 2031,
-        "source": "Reported patent schedule - verify country-specific rights",
-        "verified": False
-    },
-    {
-        "region": "Japan",
-        "year": 2032,
-        "source": "Reported patent schedule - verify applicable patent",
-        "verified": False
-    },
+    {"region": "United States", "year": 2028.0, "source": "Widely reported; not verified - cite the 10-K page", "verified": False},
+    {"region": "China", "year": 2028.0, "source": "Widely reported; not verified - check local rights", "verified": False},
+    {"region": "European Union", "year": 2031.0, "source": "Widely reported; not verified - check country-specific rights", "verified": False},
+    {"region": "Japan", "year": 2032.0, "source": "Widely reported; not verified - cite the 10-K page", "verified": False},
 ])
-
 
 st.title("Merck & Co. (MRK) | Equity Research & Valuation")
 st.caption("Educational research tool. Not investment advice. Market and filing data may be delayed or revised.")
@@ -148,12 +127,25 @@ with st.sidebar:
     keytruda_fy = st.number_input(
         "Fiscal year of the Keytruda revenue above", min_value=2015, max_value=2035, value=2024, step=1,
         help="Must match the fiscal year of the total revenue taken from SEC filings, or the revenue split is distorted.")
+    roll_forward = st.checkbox(
+        "Roll Keytruda revenue forward to the SEC base year", value=False,
+        help="If the Keytruda input is from an earlier fiscal year than the latest SEC year, grow it forward at the pre-erosion "
+             "Keytruda growth rate. This is a stopgap: entering the reported figure for the SEC base year is better.")
     non_keytruda_growth = st.number_input("Existing non-Keytruda annual growth (%)", min_value=-10.0, max_value=20.0, value=3.0, step=0.5,
                                           help="Growth of the existing portfolio. Keep this modest if you also add pipeline revenue below, "
                                                "to avoid counting new launches twice.")
     pre_cliff_growth = st.number_input("Keytruda growth before erosion (%)", min_value=-20.0, max_value=30.0, value=5.0, step=0.5)
     erosion = st.number_input("Annual Keytruda erosion after cliff begins (%)", min_value=0.0, max_value=80.0, value=25.0, step=1.0)
-    cliff_start_year = st.number_input("First erosion year", min_value=2026, max_value=2035, value=2029, step=1)
+    cliff_start_year = st.number_input("First erosion year (US)", min_value=2026, max_value=2035, value=2029, step=1,
+                                       help="First year of US Keytruda erosion. Ex-US erosion starts later (see below).")
+    us_share_pct = st.number_input(
+        "US share of Keytruda revenue (%)", min_value=0.0, max_value=100.0, value=55.0, step=1.0,
+        help="PLACEHOLDER. Take the US share of Keytruda sales from Merck's 10-K or earnings release for the base year.")
+    exus_delay = st.number_input(
+        "Ex-US erosion starts this many years after the US", min_value=0, max_value=8, value=2, step=1,
+        help="Reported ex-US exclusivity runs later than the US (EU and Japan, per the exclusivity table), so ex-US erosion starts "
+             "later. One blended delay is used for all ex-US regions, and China (reported 2028) is not modelled separately. "
+             "Set to 0 to erode all regions from the same year.")
     mature_kt_growth = st.number_input(
         "No-cliff counterfactual: Keytruda growth from the first erosion year (%)", min_value=-20.0, max_value=30.0,
         value=3.0, step=0.5,
@@ -971,20 +963,36 @@ def realized_launch(products, years, base_year, success, peak_mult, delay):
 
 
 # ----------------------------- Scenario + DCF model -----------------------------
+def _step_keytruda(kt, yr, cliff_year, a, erosion_rate, no_cliff):
+    """One year of Keytruda revenue for one region: pre-cliff growth, then erosion (or mature growth in the counterfactual)."""
+    if yr < cliff_year:
+        return kt * (1 + a["pre_growth"])
+    if no_cliff:
+        return kt * (1 + a.get("mature_growth", a["pre_growth"]))
+    return kt * (1 - erosion_rate)
+
+
 def build_path(total_revenue, keytruda_rev, years, base_year, a, scenario, sp, launch=None, use_generic=True,
                no_cliff=False):
     """
     Revenue path for one scenario ($bn). Splits revenue into Keytruda, the existing non-Keytruda portfolio,
     a generic pipeline curve and named launch assets. `a` holds base assumptions (fractions); `sp` the scenario
     multipliers; `launch` is the output of build_launch_revenue for this scenario (or None).
-    no_cliff=True is the counterfactual: from the cliff year Keytruda keeps GROWING at a["mature_growth"] (falling back
-    to the pre-cliff rate) instead of eroding. Every other input (other-growth, pipeline) is untouched, so only Keytruda changes.
+    Keytruda is split into a US part (erosion starts at a["cliff_year"]) and an ex-US part (erosion starts
+    a["exus_delay"] years later). Both parts use the same annual erosion rate.
+    no_cliff=True is the counterfactual: from its cliff year each Keytruda part keeps GROWING at a["mature_growth"]
+    (falling back to the pre-cliff rate) instead of eroding. Every other input (other-growth, pipeline) is untouched,
+    so only Keytruda changes.
     """
     s = sp[scenario]
     erosion_rate = 0.0 if no_cliff else min(0.85, max(0.0, a["erosion"] * s["erosion_mult"]))
     other_growth = a["non_key_growth"] + s["growth_adj"] / 100
-    kt = min(float(keytruda_rev), float(total_revenue))
-    other = max(0.0, total_revenue - kt)
+    kt_total = min(float(keytruda_rev), float(total_revenue))
+    us_share = min(1.0, max(0.0, float(a.get("us_share", 1.0))))
+    kt_us, kt_ex = kt_total * us_share, kt_total * (1.0 - us_share)
+    us_cliff = int(a["cliff_year"])
+    ex_cliff = us_cliff + int(a.get("exus_delay", 0))
+    other = max(0.0, total_revenue - kt_total)
     if launch is not None and not launch.empty:
         by_year = launch.groupby("Year")[["Risk-adjusted revenue", "Risk-adjusted EBIT"]].sum()
     else:
@@ -994,16 +1002,14 @@ def build_path(total_revenue, keytruda_rev, years, base_year, a, scenario, sp, l
     for i in range(1, years + 1):
         yr = base_year + i
         other *= (1 + other_growth)
-        if yr < a["cliff_year"]:
-            kt *= (1 + a["pre_growth"])
-        elif no_cliff:
-            kt *= (1 + a.get("mature_growth", a["pre_growth"]))
-        else:
-            kt *= (1 - erosion_rate)
+        kt_us = _step_keytruda(kt_us, yr, us_cliff, a, erosion_rate, no_cliff)
+        kt_ex = _step_keytruda(kt_ex, yr, ex_cliff, a, erosion_rate, no_cliff)
+        kt = kt_us + kt_ex
         generic = a["pipe_y1"] * (1 + a["pipe_growth"]) ** (i - 1) * s["pipeline_mult"] if use_generic else 0.0
         named = float(by_year["Risk-adjusted revenue"].get(yr, 0.0))
         named_ebit = float(by_year["Risk-adjusted EBIT"].get(yr, 0.0))
         rows.append({"Scenario": scenario, "Year": yr, "Keytruda": kt,
+                     "Keytruda (US)": kt_us, "Keytruda (ex-US)": kt_ex,
                      "Existing non-Keytruda": other, "Generic pipeline": generic, "Named launch assets": named,
                      "Pipeline / new launches": generic + named,
                      "Total revenue": kt + other + generic + named,
@@ -1013,25 +1019,29 @@ def build_path(total_revenue, keytruda_rev, years, base_year, a, scenario, sp, l
 
 def run_dcf(path, starting_revenue, kt_margin, other_margin, tax, da_pct, capex_pct, nwc_pct):
     """
-    FCFF by year. EBIT = Keytruda x Keytruda margin + (existing + generic pipeline) x other-products margin
+    FCFF by year (vectorized). EBIT = Keytruda x Keytruda margin + (existing + generic pipeline) x other-products margin
     + named-launch-asset EBIT (already net of development cost). Change in NWC = (revenue this year - revenue last year)
     x NWC percentage, so it responds to revenue growth and releases cash when revenue shrinks. All percentages are fractions.
     """
-    rows, prev = [], starting_revenue
-    for _, r in path.sort_values("Year").iterrows():
-        rev = float(r["Total revenue"])
-        kt = float(r["Keytruda"])
-        other_base = float(r["Existing non-Keytruda"]) + float(r["Generic pipeline"])
-        named_ebit = float(r["Launch EBIT"])
-        ebit = kt * kt_margin + other_base * other_margin + named_ebit
-        nopat = ebit * (1 - tax)
-        da, capex = rev * da_pct, rev * capex_pct
-        delta_nwc = (rev - prev) * nwc_pct
-        rows.append({"Year": int(r["Year"]), "Revenue": rev, "Keytruda revenue": kt, "Named-asset EBIT": named_ebit,
-                     "EBIT": ebit, "EBIT margin": ebit / rev if rev else np.nan, "NOPAT": nopat, "D&A": da,
-                     "CapEx": capex, "Change in NWC": delta_nwc, "FCFF": nopat + da - capex - delta_nwc})
-        prev = rev
-    return pd.DataFrame(rows)
+    p = path.sort_values("Year")
+    years = p["Year"].astype(int).to_numpy()
+    rev = p["Total revenue"].to_numpy(dtype=float)
+    kt = p["Keytruda"].to_numpy(dtype=float)
+    other_base = (p["Existing non-Keytruda"] + p["Generic pipeline"]).to_numpy(dtype=float)
+    named_ebit = p["Launch EBIT"].to_numpy(dtype=float)
+
+    ebit = kt * kt_margin + other_base * other_margin + named_ebit
+    nopat = ebit * (1 - tax)
+    da = rev * da_pct
+    capex = rev * capex_pct
+    prev = np.r_[float(starting_revenue), rev[:-1]]
+    delta_nwc = (rev - prev) * nwc_pct
+    margin = np.divide(ebit, rev, out=np.full_like(ebit, np.nan), where=rev != 0)
+    return pd.DataFrame({
+        "Year": years, "Revenue": rev, "Keytruda revenue": kt, "Named-asset EBIT": named_ebit,
+        "EBIT": ebit, "EBIT margin": margin, "NOPAT": nopat, "D&A": da,
+        "CapEx": capex, "Change in NWC": delta_nwc, "FCFF": nopat + da - capex - delta_nwc,
+    })
 
 
 def cash_flow_timing(years, valuation_date, mid_year):
@@ -1153,11 +1163,22 @@ sec_revenue_ok = bool(np.isfinite(latest_revenue_bn) and latest_revenue_bn > 0)
 # Base fiscal year for all scenario paths: the SEC revenue year when available, else the Keytruda input year
 base_year = sec_fy if (sec_revenue_ok and sec_fy) else int(keytruda_fy)
 
+# Optional stopgap: grow the Keytruda input forward to the SEC base year so the revenue split uses one fiscal year.
+keytruda_revenue_input = float(keytruda_revenue)
+keytruda_fy_used = int(keytruda_fy)
+kt_rolled = False
+if roll_forward and sec_revenue_ok and sec_fy and sec_fy > int(keytruda_fy):
+    keytruda_revenue = keytruda_revenue_input * (1 + pre_cliff_growth / 100) ** (sec_fy - int(keytruda_fy))
+    keytruda_fy_used = int(sec_fy)
+    kt_rolled = True
+
 ASSUME = {
     "non_key_growth": non_keytruda_growth / 100,
     "pre_growth": pre_cliff_growth / 100,
     "erosion": erosion / 100,
     "cliff_year": int(cliff_start_year),
+    "us_share": us_share_pct / 100,
+    "exus_delay": int(exus_delay),
     "pipe_y1": float(pipeline_y1),
     "pipe_growth": pipeline_growth / 100,
     "mature_growth": mature_kt_growth / 100,
@@ -1306,16 +1327,16 @@ with tabs[2], guarded("Financial statements"):
 with tabs[3], guarded("Patent cliff"):
     st.subheader("Keytruda patent-cliff scenario model")
     st.markdown(
-        "This module splits Merck's revenue into **Keytruda**, the **existing non-Keytruda portfolio**, a **generic pipeline** "
-        "curve and **named launch assets** (risk-adjusted by probability of success), then applies explicit scenario "
-        "assumptions. The Keytruda starting revenue is a user-editable input: verify it against Merck's annual report."
+        "This module splits Merck's revenue into **Keytruda** (US and ex-US), the **existing non-Keytruda portfolio**, a "
+        "**generic pipeline** curve and **named launch assets** (risk-adjusted by probability of success), then applies explicit "
+        "scenario assumptions. The Keytruda starting revenue is a user-editable input: verify it against Merck's annual report."
     )
 
     with st.expander("Loss-of-exclusivity dates by region (verify before relying on the cliff year)", expanded=False):
-        st.caption("These dates are NOT verified. The US year is the commonly cited figure, not one confirmed here. Check Merck's latest "
-                   "10-K and other disclosures for the patent and market-exclusivity dates of each region and formulation, and write the "
-                   "source in the last column. Ex-US dates differ from the US date. This table is a checklist and does not feed the "
-                   "model: the model uses the single 'First erosion year' in the sidebar.")
+        st.caption("These dates are widely reported but NOT verified here. Check Merck's latest 10-K and other disclosures for the "
+                   "patent and market-exclusivity dates of each region and formulation, and write the source in the last column. "
+                   "Ex-US dates differ from the US date. This table is a checklist and does not feed the model directly: the model "
+                   "uses the sidebar's 'First erosion year (US)' and the ex-US delay, so set the delay from the dates below.")
         excl = st.data_editor(
             EXCLUSIVITY_DEFAULTS, num_rows="dynamic", key="excl_editor", hide_index=True,
             column_config={
@@ -1369,12 +1390,15 @@ with tabs[3], guarded("Patent cliff"):
 
     c1, c2, c3 = st.columns(3)
     c1.metric(f"Total revenue (FY{sec_fy})" if sec_revenue_ok else "Total revenue (illustrative)", fmt_bn(pc_revenue_bn))
-    c2.metric(f"Keytruda revenue (FY{int(keytruda_fy)} input)", fmt_bn(keytruda_revenue))
+    c2.metric(f"Keytruda revenue (FY{keytruda_fy_used}{' rolled forward' if kt_rolled else ' input'})", fmt_bn(keytruda_revenue))
     c3.metric("Implied other revenue", fmt_bn(max(0.0, pc_revenue_bn - keytruda_revenue)))
-    if sec_revenue_ok and sec_fy != int(keytruda_fy):
-        st.warning(f"Fiscal-year mismatch: total revenue is FY{sec_fy} (SEC) but the Keytruda input is FY{int(keytruda_fy)}. "
+    if kt_rolled:
+        st.info(f"The Keytruda input (${keytruda_revenue_input:,.1f}B, FY{int(keytruda_fy)}) was grown forward at "
+                f"{pre_cliff_growth:.1f}%/yr to FY{sec_fy}. Replace it with the reported FY{sec_fy} figure when you have it.")
+    if sec_revenue_ok and sec_fy != keytruda_fy_used:
+        st.warning(f"Fiscal-year mismatch: total revenue is FY{sec_fy} (SEC) but the Keytruda input is FY{keytruda_fy_used}. "
                    "The revenue split is distorted until both refer to the same year. Update the Keytruda revenue and "
-                   "fiscal year in the sidebar.")
+                   "fiscal year in the sidebar, or tick the roll-forward option.")
     if keytruda_revenue >= pc_revenue_bn:
         st.warning("Keytruda revenue input is greater than or equal to total company revenue. Check the reporting year and units.")
 
@@ -1394,6 +1418,8 @@ with tabs[3], guarded("Patent cliff"):
             pm, km, dl = launch_scn[name]
             lines.append(f"Launch PoS x{pm:.2f} · peak x{km:.2f} · delay {dl}y")
         col.write(" · ".join(lines))
+    st.caption(f"Keytruda is split {us_share_pct:.0f}% US (erosion from {int(cliff_start_year)}) and {100 - us_share_pct:.0f}% ex-US "
+               f"(erosion from {int(cliff_start_year) + int(exus_delay)}). The US share and the ex-US delay are sidebar inputs.")
 
     # Counterfactual: Base scenario, only Keytruda changes (keeps growing instead of eroding)
     cf_path = make_path(pc_revenue_bn, keytruda_revenue, "Base", no_cliff=True)
@@ -1402,7 +1428,7 @@ with tabs[3], guarded("Patent cliff"):
                   title="Projected total revenue by patent-cliff scenario")
     fig.update_layout(yaxis_title="Revenue ($bn)")
     st.plotly_chart(fig, key="pc_total")
-    st.caption(f"The no-cliff line keeps Keytruda growing at {mature_kt_growth:.1f}%/yr from the first erosion year and holds the "
+    st.caption(f"The no-cliff line keeps Keytruda growing at {mature_kt_growth:.1f}%/yr from each region's first erosion year and holds the "
                "Base scenario's other-growth and replacement-revenue assumptions unchanged, so the gap to the Base line is the "
                "effect of Keytruda erosion alone.")
 
@@ -1432,8 +1458,8 @@ with tabs[3], guarded("Patent cliff"):
                        "mrk_patent_scenarios.csv", "text/csv")
     st.caption("This is a simplified scenario model, not a company forecast. Scenario multipliers are narrative assumptions, "
                "not evidence-based estimates: replace them with research on biosimilar timing, pricing, market share and "
-               "Merck's pipeline. It does not model geographic patent differences, litigation outcomes, "
-               "or volume/price dynamics.")
+               "Merck's pipeline. Geography is modelled only through a US / ex-US split with one blended ex-US delay; it does not "
+               "model country-specific patents, litigation outcomes, the subcutaneous formulation, or volume/price dynamics.")
     st.caption("A Monte Carlo simulation of these assumptions is at the bottom of this tab.")
 
 # ----------------------------- DCF valuation -----------------------------
@@ -1679,6 +1705,8 @@ with tabs[4], guarded("DCF valuation"):
             ("WACC exceeds the terminal growth rate used", wacc > g_used),
             ("FCFF = NOPAT + D&A - CapEx - change in NWC in every year", bool(np.allclose(forecast["FCFF"], recompute_fcff))),
             ("Revenue components sum to total revenue", bool(np.allclose(component_sum, path_sel["Total revenue"]))),
+            ("Keytruda = US + ex-US Keytruda in every year",
+             bool(np.allclose(path_sel["Keytruda"], path_sel["Keytruda (US)"] + path_sel["Keytruda (ex-US)"]))),
             ("Pipeline column = generic pipeline + named launch assets",
              bool(np.allclose(path_sel["Pipeline / new launches"], path_sel["Generic pipeline"] + path_sel["Named launch assets"]))),
             ("EV = PV of FCFF + PV of terminal value", bool(np.isclose(res["ev"], res["pv_fcff"] + res["pv_tv"]))),
@@ -1724,7 +1752,8 @@ with tabs[4], guarded("DCF valuation"):
 
         st.markdown(
             "**Cliff effect (only Keytruda changes):** the same scenario, with the same non-Keytruda growth and the same replacement "
-            f"revenue in both runs. The counterfactual keeps Keytruda growing at {mature_kt_growth:.1f}%/yr from {int(cliff_start_year)}.")
+            f"revenue in both runs. The counterfactual keeps Keytruda growing at {mature_kt_growth:.1f}%/yr from each region's "
+            f"first erosion year ({int(cliff_start_year)} US, {int(cliff_start_year) + int(exus_delay)} ex-US).")
         k1, k2, k3 = st.columns(3)
         k1.metric("Value with no cliff", f"{v_n1:,.2f}" if pd.notna(v_n1) else "—")
         k2.metric(f"Value in {dcf_scenario} case", f"{v_c1:,.2f}" if pd.notna(v_c1) else "—")
@@ -1822,7 +1851,8 @@ with tabs[3], guarded("Monte Carlo"):
         "(a Bernoulli draw using its probability of success), rather than being averaged. The output is a distribution of revenue "
         "and value, not a single number. The distributions below are your assumptions, not evidence.")
 
-    if "dcf_for" not in globals() or "starting_revenue" not in globals():
+    _needed = ("dcf_for", "starting_revenue", "total_ebit_start", "kt_start", "other_start", "override")
+    if any(name_ not in globals() for name_ in _needed):
         st.warning("The DCF inputs are not available (the DCF tab may have hit an error), so the simulation cannot run.")
     else:
         cy0 = int(cliff_start_year)
@@ -1844,11 +1874,14 @@ with tabs[3], guarded("Monte Carlo"):
             e_max = ec.number_input("Maximum (%)", min_value=0.0, max_value=80.0,
                                     value=float(round(min(80.0, erosion * 2.0), 1)), step=1.0, key="mc_e_max")
 
-            st.markdown(f"**First erosion year (discrete; the sidebar value is {cy0})**")
+            st.markdown(f"**First US erosion year (discrete: the sidebar year, {cy0}, and the two years after it; "
+                        f"ex-US follows {int(exus_delay)} years later)**")
+            st.caption("Years before the sidebar year are not drawn: US exclusivity is reported to end in 2028, so erosion cannot "
+                       "start earlier. Move the sidebar year to change the range.")
             ya, yb, yc = st.columns(3)
-            p_early = ya.number_input(f"{cy0 - 1} (%)", min_value=0.0, max_value=100.0, value=25.0, step=5.0, key="mc_p_early")
-            p_base = yb.number_input(f"{cy0} (%)", min_value=0.0, max_value=100.0, value=50.0, step=5.0, key="mc_p_base")
-            p_late = yc.number_input(f"{cy0 + 1} (%)", min_value=0.0, max_value=100.0, value=25.0, step=5.0, key="mc_p_late")
+            p_y0 = ya.number_input(f"{cy0} (%)", min_value=0.0, max_value=100.0, value=50.0, step=5.0, key="mc_p_y0")
+            p_y1 = yb.number_input(f"{cy0 + 1} (%)", min_value=0.0, max_value=100.0, value=30.0, step=5.0, key="mc_p_y1")
+            p_y2 = yc.number_input(f"{cy0 + 2} (%)", min_value=0.0, max_value=100.0, value=20.0, step=5.0, key="mc_p_y2")
 
             st.markdown("**Other uncertain inputs (normal distributions centred on the current inputs; spread = standard deviation)**")
             ga, gb, gc, gd = st.columns(4)
@@ -1868,12 +1901,13 @@ with tabs[3], guarded("Monte Carlo"):
             d2 = rd.number_input("Delayed 2 years (%)", min_value=0.0, max_value=100.0, value=10.0, step=5.0, key="mc_d2")
             st.caption("The named-asset table (peak sales, probability of success, margin, development cost) is used as the centre of each "
                        "draw; the Bull/Base/Bear launch levers are not used here. The generic pipeline curve, if selected in the sidebar, "
-                       "is scaled by the same replacement factor.")
+                       "is scaled by the same replacement factor. When the Keytruda margin is drawn, the other-products margin is "
+                       "recomputed so the starting blended margin stays at the DCF-tab value (unless you overrode it there).")
 
         run_mc = st.button("Run Monte Carlo", type="primary")
 
         if run_mc:
-            probs_year = np.array([p_early, p_base, p_late], dtype=float)
+            probs_year = np.array([p_y0, p_y1, p_y2], dtype=float)
             probs_delay = np.array([d0, d1, d2], dtype=float)
             if not (e_min <= e_mode <= e_max):
                 st.error("Erosion distribution needs minimum <= most likely <= maximum.")
@@ -1896,7 +1930,7 @@ with tabs[3], guarded("Monte Carlo"):
                 ktm_draw = np.clip(rng.normal(kt_m, sd_ktm / 100, n), -0.10, 0.95)
                 w_shift = rng.normal(0.0, sd_wacc / 100, n)
                 rep_factor = np.exp(-sigma * z_w)                      # >1 means stronger replacement revenue
-                cliff_years = rng.choice([cy0 - 1, cy0, cy0 + 1], size=n, p=probs_year)
+                cliff_years = rng.choice([cy0, cy0 + 1, cy0 + 2], size=n, p=probs_year)
 
                 use_named = rev_source != SRC_GENERIC and len(launch_products) > 0
                 P = len(launch_products)
@@ -1920,7 +1954,12 @@ with tabs[3], guarded("Monte Carlo"):
                     sp_i = {"mc": {"erosion_mult": 1.0, "growth_adj": 0.0, "pipeline_mult": float(rep_factor[i])}}
                     path_i = build_path(starting_revenue, keytruda_revenue, forecast_years, base_year, a_i, "mc", sp_i,
                                         launch=launch_df, use_generic=(rev_source != SRC_NAMED))
-                    _, r_i = dcf_for(path_i, w=wacc + float(w_shift[i]), ktm=float(ktm_draw[i]))
+                    # Keep the starting blended margin fixed: re-solve the other-products margin for this Keytruda margin draw
+                    if (not override) and other_start > 0:
+                        om_i = float(np.clip((total_ebit_start - kt_start * float(ktm_draw[i])) / other_start, -0.10, 0.60))
+                    else:
+                        om_i = None
+                    _, r_i = dcf_for(path_i, w=wacc + float(w_shift[i]), ktm=float(ktm_draw[i]), om=om_i)
                     totals.append(path_i["Total revenue"].to_numpy())
                     kt_paths.append(path_i["Keytruda"].to_numpy())
                     ps_vals.append(r_i["per_share"])
@@ -1931,7 +1970,7 @@ with tabs[3], guarded("Monte Carlo"):
 
                 draws = pd.DataFrame({
                     "Keytruda erosion rate": eros,
-                    "First erosion year": cliff_years.astype(float),
+                    "First erosion year (US)": cliff_years.astype(float),
                     "Existing non-Keytruda growth": nk_growth,
                     "Keytruda pre-cliff growth": pre_g,
                     "Keytruda EBIT margin": ktm_draw,
@@ -2040,9 +2079,10 @@ with tabs[3], guarded("Monte Carlo"):
             st.download_button("Download simulation draws and results CSV", export.to_csv(index=False).encode(),
                                "mrk_monte_carlo.csv", "text/csv")
             st.caption("Limitations: the results are only as good as the distributions, which are assumptions. Failed launches keep "
-                       "spending development cost until the (delayed) launch year. Starting margins, D&A, CapEx, NWC and net debt are "
-                       "held at the DCF-tab values, apart from the Keytruda margin and WACC draws. Terminal-growth capping from the "
-                       "sidebar applies in every draw. Not a forecast or investment advice.")
+                       "spending development cost until the (delayed) launch year. D&A, CapEx, NWC and net debt are held at the "
+                       "DCF-tab values, apart from the Keytruda margin and WACC draws. The US share and ex-US delay are fixed at the "
+                       "sidebar values. Terminal-growth capping from the sidebar applies in every draw. Not a forecast or "
+                       "investment advice.")
 
 # ----------------------------- Peer comparison -----------------------------
 with tabs[5], guarded("Peer comparison"):
@@ -2139,19 +2179,21 @@ with tabs[6], guarded("Methodology"):
 
 **Scenario model**
 - Revenue is split into Keytruda, the existing non-Keytruda portfolio, a generic pipeline curve and named launch assets. The sidebar selects which replacement-revenue sources are used; using both can double count.
+- Keytruda is split into a US part and an ex-US part using the sidebar's US share (a placeholder to be replaced from the 10-K). US erosion starts in the first erosion year; ex-US erosion starts a stated number of years later, because reported ex-US exclusivity (EU, Japan) runs later than the US. Both parts use the same annual erosion rate. One blended delay is used for all ex-US regions, and China (reported 2028) is not modelled separately. Setting the delay to 0 erodes all regions from the same year.
 - Bull: slower biosimilar penetration and stronger replacement-product growth. Base: moderate erosion and continued growth elsewhere. Bear: faster biosimilar penetration and weaker replacement growth. These are narratives, not predictions; the multipliers are editable and not evidence-based estimates.
-- The Keytruda input and the SEC total revenue must refer to the same fiscal year; the app warns when they differ.
+- The Keytruda input and the SEC total revenue must refer to the same fiscal year; the app warns when they differ. An optional stopgap grows the Keytruda input forward to the SEC base year at the pre-erosion Keytruda growth rate.
 - The DCF includes a WACC vs terminal-growth table, an erosion vs growth table, a tax-rate table, a beta table, a Bull/Base/Bear comparison and a calculation audit.
 
 **No-cliff counterfactual and value bridge**
-- Counterfactual: from the first erosion year Keytruda keeps growing at a stated mature rate (sidebar; set it equal to the pre-cliff rate if you prefer). Zero erosion is not a counterfactual because it makes Keytruda flat, not growing. Other-growth, pipeline and launch assumptions are held identical to the compared case, so only Keytruda changes and the scenario multipliers are not mixed into the "cliff effect".
+- Counterfactual: from each region's first erosion year Keytruda keeps growing at a stated mature rate (sidebar; set it equal to the pre-cliff rate if you prefer). Zero erosion is not a counterfactual because it makes Keytruda flat, not growing. Other-growth, pipeline and launch assumptions are held identical to the compared case, so only Keytruda changes and the scenario multipliers are not mixed into the "cliff effect".
 - Cliff effect = value of the selected case minus value of the same case with the counterfactual Keytruda path.
 - Bridge: four runs (no cliff / cliff) x (no replacement / replacement). Attribution depends on step order because of tax, NWC and margin-mix interactions, so both orders are shown. Order A (charted): Keytruda erosion first, then replacement revenue. Order B: replacement first, then erosion. The difference between the orders is the interaction term.
-- Exclusivity dates: the table in the Patent cliff tab is an unverified checklist. The US year is a commonly cited figure, not one confirmed in this app. Check Merck's 10-K and other disclosures, and remember that ex-US dates differ.
+- Exclusivity dates: the table in the Patent cliff tab is an unverified checklist. The years shown are widely reported figures, not ones confirmed in this app. Check Merck's 10-K and other disclosures, and use them to set the first erosion year and the ex-US delay.
 - A longer horizon helps only if the business stabilizes; check the final-year revenue growth before relying on the terminal value.
 
 **Monte Carlo simulation (Patent cliff tab)**
-- Each draw samples: Keytruda erosion (triangular, min / most likely / max), first erosion year (discrete, one year either side of the sidebar value), existing non-Keytruda growth, Keytruda pre-cliff growth, Keytruda EBIT margin and a WACC shift (normal, centred on the current inputs), and a replacement-revenue factor (lognormal).
+- Each draw samples: Keytruda erosion (triangular, min / most likely / max), first US erosion year (discrete: the sidebar year and the two years after it, so erosion never starts before the reported 2028 US exclusivity date; ex-US follows with the sidebar delay), existing non-Keytruda growth, Keytruda pre-cliff growth, Keytruda EBIT margin and a WACC shift (normal, centred on the current inputs), and a replacement-revenue factor (lognormal).
+- When the Keytruda margin is drawn, the other-products margin is re-solved so the starting blended EBIT margin stays at the DCF-tab value (unless that margin was overridden), so the draw varies Keytruda's profitability rather than the starting profit.
 - Correlation: a shared latent factor links erosion severity to replacement weakness through a Gaussian copula, so severe erosion tends to come with weaker non-Keytruda growth, pipeline and launch peak sales. The correlation is an input, not an estimate.
 - Named launch assets: each either succeeds or fails in a draw (Bernoulli with its probability of success) instead of being probability-weighted. Peak sales are scaled by the replacement factor and an asset-specific lognormal term, and launch can be delayed 0, 1 or 2 years. A failed asset earns no revenue but still incurs development cost until the delayed launch year, which is conservative.
 - Each draw's revenue path is valued with the DCF-tab settings (starting margin split, D&A, CapEx, NWC, tax, net debt and other claims, terminal growth cap). Outputs: distribution and percentiles of value, probability of exceeding the current price, a revenue fan chart against the Base scenario, and Spearman rank correlations showing which inputs drive value.
@@ -2178,7 +2220,8 @@ with tabs[6], guarded("Methodology"):
 
 **Important limitations**
 - Patent expiration and biosimilar launch dates are legal and commercial uncertainties; verify the specific patents, geographies, and litigation status from primary sources.
-- The patent-cliff model is a simplified revenue bridge, not a pharmaceutical product-level forecast.
+- The patent-cliff model is a simplified revenue bridge, not a pharmaceutical product-level forecast. Geography is modelled only through a US / ex-US split with one ex-US delay, and the subcutaneous formulation, price and volume dynamics and litigation are not modelled separately.
+- The US share of Keytruda revenue and the ex-US delay are placeholder inputs until sourced.
 - The DCF is a teaching model. It should be improved with explicit product/segment forecasts, margin drivers, tax assumptions, and a complete balance-sheet bridge. Pension, lease and minority-interest inputs default to zero and must be filled from the 10-K; diluted shares are also not used by default.
 - The tax rate is a flat judgment call; see the tax-rate sensitivity table.
 - The beta is a judgment call as well; see the beta sensitivity table. Peer betas are raw daily regressions and are not relevered to Merck's capital structure.
