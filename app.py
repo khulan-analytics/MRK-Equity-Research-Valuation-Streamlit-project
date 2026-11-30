@@ -56,14 +56,30 @@ SCENARIO_NARRATIVES = {
 # (erosion multiplier, change in non-Keytruda growth in percentage points, pipeline multiplier)
 SCENARIO_DEFAULTS = {"Bull": (0.6, 1.0, 1.5), "Base": (1.0, 0.0, 1.0), "Bear": (1.5, -2.0, 0.5)}
 
-# Named launch assets. ILLUSTRATIVE placeholders: replace every number with a sourced estimate and record the source.
-# Money in $bn. pos = probability of technical and regulatory success; margin = EBIT margin once launched;
-# dev_cost = annual development spend before launch.
+# Named Merck pipeline assets.
+# Financial assumptions remain illustrative placeholders: replace with sourced estimates.
+# Money in $bn. pos = probability of technical and regulatory success.
 LAUNCH_DEFAULT_PRODUCTS = pd.DataFrame([
-    {"name": "CD388 (Cidara, flu prevention)", "launch_year": 2029, "peak": 3.0, "years_to_peak": 6,
-     "pos": 0.60, "margin": 0.50, "dev_cost": 0.40, "source": "Illustrative placeholder - replace"},
-    {"name": "TERN-701 (Terns, CML)", "launch_year": 2030, "peak": 4.0, "years_to_peak": 6,
-     "pos": 0.45, "margin": 0.55, "dev_cost": 0.50, "source": "Illustrative placeholder - replace"},
+    {
+        "name": "MK-1406 (formerly CD388; influenza prevention)",
+        "launch_year": 2029,
+        "peak": 3.0,
+        "years_to_peak": 6,
+        "pos": 0.60,
+        "margin": 0.50,
+        "dev_cost": 0.40,
+        "source": "Merck acquired Cidara Jan 7, 2026; Phase 3. Financial assumptions illustrative."
+    },
+    {
+        "name": "MK-4208 (formerly TERN-701; CML)",
+        "launch_year": 2030,
+        "peak": 4.0,
+        "years_to_peak": 6,
+        "pos": 0.45,
+        "margin": 0.55,
+        "dev_cost": 0.50,
+        "source": "Merck acquired Terns May 5, 2026; Phase 1/2. Financial assumptions illustrative."
+    },
 ])
 # Scenario levers: probability multiplier, peak-sales multiplier, launch delay in years
 LAUNCH_SCENARIOS = {"Bull": (1.15, 1.30, 0), "Base": (1.00, 1.00, 0), "Bear": (0.70, 0.60, 1)}
