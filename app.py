@@ -98,7 +98,7 @@ EXCLUSIVITY_DEFAULTS = pd.DataFrame([
 ])
 
 st.title("MSBA Student | University at Buffalo")
-st.caption(MSBA Student Khulan Ganzorig| University at Buffalo|"Equity Research & Valuation | FP&A | Financial Modeling")
+st.caption("MSBA Student Khulan Ganzorig| University at Buffalo|Equity Research & Valuation | FP&A | Financial Modeling")
 
 with st.sidebar:
     st.header("Data & assumptions")
