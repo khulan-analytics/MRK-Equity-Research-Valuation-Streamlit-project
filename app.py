@@ -97,8 +97,8 @@ EXCLUSIVITY_DEFAULTS = pd.DataFrame([
     {"region": "Japan", "year": 2032.0, "source": "Widely reported; not verified - cite the 10-K page", "verified": False},
 ])
 
-st.title("Merck & Co. (MRK) | Equity Research & Valuation")
-st.caption("Educational research tool. Not investment advice. Market and filing data may be delayed or revised.")
+st.title("MSBA Student | University at Buffalo")
+st.caption("Equity Research & Valuation | FP&A | Financial Modeling")
 
 with st.sidebar:
     st.header("Data & assumptions")
