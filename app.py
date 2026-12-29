@@ -97,6 +97,13 @@ EXCLUSIVITY_DEFAULTS = pd.DataFrame([
     {"region": "Japan", "year": 2032.0, "source": "Widely reported; not verified - cite the 10-K page", "verified": False},
 ])
 
+import streamlit as st
+
+st.set_page_config(
+    page_title="MSBA | Equity Research & FP&A",
+    layout="wide"
+)
+
 st.title("MSBA Student | University at Buffalo")
 st.caption("Equity Research & Valuation | FP&A | Financial Modeling")
 
